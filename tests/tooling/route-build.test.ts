@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as compiler from "@hesperia/compiler/tooling";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
 import { createHash } from "node:crypto";
 import {
   buildRouteGuards,
+  checkRouteRuntimeCapabilities,
   routeFilesFromManifest,
 } from "../../packages/tooling/src/route-build.ts";
 import { createStaticEntriesArtifacts } from "../../packages/tooling/src/route-load-artifact.ts";
@@ -67,6 +69,356 @@ async function routeFixture(): Promise<string> {
 
   return root;
 }
+
+async function routeRuntimeFixture(
+  resolverClass = compiler.ModuleResolver,
+  runtimeExtension: "js" | "ts" = "js",
+) {
+  const root = await routeFixture();
+  const runtimeName = `runtime.${runtimeExtension}`;
+  const runtimeFilename = join(root, runtimeName);
+  const leafFilename = join(root, "leaf.js");
+  const routeFilename = join(root, "src/routes/+route.ts");
+  const runtimeSource = 'import { allow } from "./leaf.js"; export const run = () => allow();';
+  const modules = [
+    { filename: runtimeFilename, source: runtimeSource },
+    { filename: leafFilename, source: "export const allow = () => true;" },
+    {
+      filename: routeFilename,
+      source:
+        'import { route } from "hesperia/routing"; const guard = () => true; export default route({ guard });',
+    },
+  ];
+  const routingFilename = Bun.resolveSync(
+    "hesperia/routing",
+    join(import.meta.dir, "../../packages/tooling/src"),
+  );
+  const resolution = new resolverClass(
+    root,
+    new Map(modules.map((item) => [item.filename, item.source])),
+    "production",
+  );
+  const runtimeEntry = resolution.resolve(routeFilename, `../../${runtimeName}`);
+
+  if (runtimeEntry.kind !== "resolved") throw new Error(runtimeEntry.message);
+
+  return {
+    root,
+    modules,
+    runtimeFilename,
+    leafFilename,
+    routeFilename,
+    routingFilename,
+    resolution,
+    runtimeEntry,
+  };
+}
+
+test("route Runtime reuses one transitive check with an unchanged routing capture", async () => {
+  const {
+    root,
+    modules,
+    runtimeFilename,
+    leafFilename,
+    routeFilename,
+    routingFilename,
+    resolution,
+    runtimeEntry,
+  } = await routeRuntimeFixture();
+  const routing = resolution.captureCompilerEntry(routingFilename);
+  const analyze = spyOn(compiler, "analyzeBrowserCapabilities");
+
+  try {
+    const checked = checkRouteRuntimeCapabilities(root, modules, resolution, runtimeEntry);
+    const leaf = resolution.capturedRequestEdge(runtimeFilename, "./leaf.js");
+
+    expect(checked.diagnostics).toEqual([]);
+
+    expect(checked.receipt).toBeDefined();
+
+    expect(leaf).toMatchObject({ outcome: "resolved", resolvedFilename: leafFilename });
+
+    const input = { modules, routeFiles: [routeFilename] };
+    const options = { root, resolution, runtimeEntry, runtimeCapabilityReceipt: checked.receipt! };
+    const result = await buildRouteGuards(input, options);
+
+    expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+      [runtimeEntry.filename],
+      [routeFilename],
+    ]);
+
+    expect(result.diagnostics).toEqual([]);
+
+    expect(result.guards).toHaveLength(1);
+
+    expect(resolution.capturedRequestEdge(runtimeFilename, "./leaf.js")).toBe(leaf);
+
+    expect(resolution.capturedSources).toContain(routing);
+
+    const withoutReceipt = await buildRouteGuards(input, options);
+
+    expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+      [runtimeEntry.filename],
+      [routeFilename],
+      [runtimeEntry.filename],
+      [routeFilename],
+    ]);
+
+    expect(withoutReceipt.diagnostics).toEqual(result.diagnostics);
+
+    expect(withoutReceipt.guards.map(({ code }) => code)).toEqual(
+      result.guards.map(({ code }) => code),
+    );
+  } finally {
+    analyze.mockRestore();
+  }
+});
+
+test("route Runtime refuses captured TypeScript without an emitted guard dependency", async () => {
+  const {
+    root,
+    modules,
+    runtimeFilename,
+    leafFilename,
+    routeFilename,
+    routingFilename,
+    resolution,
+    runtimeEntry,
+  } = await routeRuntimeFixture(compiler.ModuleResolver, "ts");
+
+  resolution.captureCompilerEntry(routingFilename);
+
+  const analyze = spyOn(compiler, "analyzeBrowserCapabilities");
+
+  try {
+    expect(runtimeEntry.filename).toBe(runtimeFilename);
+
+    const checked = checkRouteRuntimeCapabilities(root, modules, resolution, runtimeEntry);
+
+    expect(checked.diagnostics).toEqual([]);
+
+    expect(checked.receipt).toBeDefined();
+
+    expect(resolution.capturedRequestEdge(runtimeFilename, "./leaf.js")).toMatchObject({
+      outcome: "resolved",
+      resolvedFilename: leafFilename,
+    });
+
+    const result = await buildRouteGuards(
+      { modules, routeFiles: [routeFilename] },
+      { root, resolution, runtimeEntry, runtimeCapabilityReceipt: checked.receipt! },
+    );
+
+    expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+      [runtimeEntry.filename],
+      [routeFilename],
+    ]);
+
+    expect(result.guards).toEqual([]);
+
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "HES-ROUTE-BUILD",
+        filename: routeFilename,
+        message: expect.stringContaining("Could not bundle route guard:"),
+        severity: "error",
+      }),
+    ]);
+  } finally {
+    analyze.mockRestore();
+  }
+});
+
+test("route Runtime checks changed transitive source despite a prior receipt", async () => {
+  const { root, modules, leafFilename, routeFilename, routingFilename, resolution, runtimeEntry } =
+    await routeRuntimeFixture();
+
+  resolution.captureCompilerEntry(routingFilename);
+
+  const analyze = spyOn(compiler, "analyzeBrowserCapabilities");
+
+  try {
+    const checked = checkRouteRuntimeCapabilities(root, modules, resolution, runtimeEntry);
+
+    expect(checked.diagnostics).toEqual([]);
+
+    expect(checked.receipt).toBeDefined();
+
+    const changed = modules.map((module) =>
+      module.filename === leafFilename
+        ? { ...module, source: "export const allow = () => process.cwd();" }
+        : module,
+    );
+    const result = await buildRouteGuards(
+      { modules: changed, routeFiles: [routeFilename] },
+      { root, resolution, runtimeEntry, runtimeCapabilityReceipt: checked.receipt! },
+    );
+
+    expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+      [runtimeEntry.filename],
+      [runtimeEntry.filename],
+    ]);
+
+    expect(result.guards).toEqual([]);
+
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "HES-CAPABILITY",
+        filename: leafFilename,
+        severity: "error",
+      }),
+    ]);
+  } finally {
+    analyze.mockRestore();
+  }
+});
+
+test("route Runtime takes the independent check when routing capture grows or the resolver is adapted", async () => {
+  class AdaptedResolver extends compiler.ModuleResolver {}
+
+  for (const resolverClass of [compiler.ModuleResolver, AdaptedResolver]) {
+    const { root, modules, routeFilename, routingFilename, resolution, runtimeEntry } =
+      await routeRuntimeFixture(resolverClass);
+    const adapted = resolverClass === AdaptedResolver;
+
+    if (adapted) resolution.captureCompilerEntry(routingFilename);
+
+    const analyze = spyOn(compiler, "analyzeBrowserCapabilities");
+
+    try {
+      const checked = checkRouteRuntimeCapabilities(root, modules, resolution, runtimeEntry);
+
+      expect(checked.diagnostics).toEqual([]);
+
+      expect(checked.receipt !== undefined).toBe(!adapted);
+
+      expect(resolution.capturedPathIdentity(routingFilename) !== undefined).toBe(adapted);
+
+      const result = await buildRouteGuards(
+        { modules, routeFiles: [routeFilename] },
+        {
+          root,
+          resolution,
+          runtimeEntry,
+          ...(checked.receipt ? { runtimeCapabilityReceipt: checked.receipt } : {}),
+        },
+      );
+
+      expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+        [runtimeEntry.filename],
+        [runtimeEntry.filename],
+        [routeFilename],
+      ]);
+
+      expect(result.diagnostics).toEqual([]);
+
+      expect(result.guards).toHaveLength(1);
+
+      expect(resolution.capturedPathIdentity(routingFilename)).toBeDefined();
+    } finally {
+      analyze.mockRestore();
+    }
+  }
+});
+
+test("route Runtime checks a newly bound generated alias with unchanged request counts", async () => {
+  const root = await routeFixture();
+  const runtimeFilename = join(root, "runtime.js");
+  const routeFilename = join(root, "src/routes/+route.ts");
+  const routingFilename = Bun.resolveSync(
+    "hesperia/routing",
+    join(import.meta.dir, "../../packages/tooling/src"),
+  );
+  const modules = [
+    {
+      filename: runtimeFilename,
+      source: 'import { allow } from "runtime-leaf"; export const run = () => allow();',
+    },
+    {
+      filename: routeFilename,
+      source:
+        'import { route } from "hesperia/routing"; const guard = () => true; export default route({ guard });',
+    },
+  ];
+
+  for (const name of ["runtime-leaf", "runtime-other"]) {
+    const directory = join(root, "node_modules", name);
+
+    await mkdir(directory, { recursive: true });
+
+    await writeFile(
+      join(directory, "package.json"),
+      JSON.stringify({
+        name,
+        exports: { ".": "./index.js", "./same-source": "./index.js" },
+      }),
+    );
+
+    await writeFile(join(directory, "index.js"), "export const allow = () => true;");
+  }
+
+  const resolution = new compiler.ModuleResolver(
+    root,
+    new Map(modules.map((item) => [item.filename, item.source])),
+    "production",
+  );
+  const entry = resolution.resolve(routeFilename, "../../runtime.js");
+
+  if (entry.kind !== "resolved") throw new Error(entry.message);
+
+  expect(resolution.resolve(runtimeFilename, "runtime-other").kind).toBe("resolved");
+
+  expect(resolution.resolve(runtimeFilename, "runtime-leaf/same-source").kind).toBe("resolved");
+
+  resolution.captureCompilerEntry(routingFilename);
+
+  const analyze = spyOn(compiler, "analyzeBrowserCapabilities");
+
+  try {
+    const checked = checkRouteRuntimeCapabilities(root, modules, resolution, entry);
+    const edges = resolution.capturedEdges.length;
+    const sources = resolution.capturedSources.length;
+
+    expect(checked.diagnostics).toEqual([]);
+
+    expect(checked.receipt).toBeDefined();
+
+    expect(() =>
+      resolution.bindGeneratedAliasToPackageRequest(
+        runtimeFilename,
+        "runtime-other",
+        "runtime-leaf",
+      ),
+    ).toThrow("Generated alias has a conflicting cached request");
+
+    resolution.bindGeneratedAliasToPackageRequest(
+      runtimeFilename,
+      "runtime-leaf/same-source",
+      "runtime-leaf",
+    );
+
+    expect(resolution.capturedEdges).toHaveLength(edges);
+
+    expect(resolution.capturedSources).toHaveLength(sources);
+
+    const result = await buildRouteGuards(
+      { modules, routeFiles: [routeFilename] },
+      { root, resolution, runtimeEntry: entry, runtimeCapabilityReceipt: checked.receipt! },
+    );
+
+    expect(analyze.mock.calls.map(([, , , entries]) => entries)).toEqual([
+      [entry.filename],
+      [entry.filename],
+      [routeFilename],
+    ]);
+
+    expect(result.diagnostics).toEqual([]);
+
+    expect(result.guards).toHaveLength(1);
+  } finally {
+    analyze.mockRestore();
+  }
+});
 
 test("flattens scanner-selected route files without evaluating route modules", () => {
   const manifest = scanRouteFiles("/project/src/routes", [

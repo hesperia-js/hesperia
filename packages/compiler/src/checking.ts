@@ -7,6 +7,7 @@ import {
   checkingView,
   checkingViewNativeMarkupCapture,
   checkingViewRouteLoadCapture,
+  createCheckingViewPair,
   type CheckingView,
   type CheckingViewNativeMarkupCapture,
   type CheckingViewRouteLoadCapture,
@@ -5112,6 +5113,22 @@ export function requestPluginEditorChecking(options: ProjectCheckingOptions): vo
   pluginEditorRequests.add(options);
 }
 
+const checkingViewRequests = new WeakMap<ProjectCheckingOptions, typeof checkingView>();
+
+/** @internal Bind one configured compilation's authored and final checking views. */
+export function createConfiguredCheckingViewPair() {
+  const pair = createCheckingViewPair();
+
+  return {
+    capture(options: ProjectCheckingOptions): void {
+      checkingViewRequests.set(options, pair.capture);
+    },
+    reuse(options: ProjectCheckingOptions): void {
+      checkingViewRequests.set(options, pair.reuse);
+    },
+  };
+}
+
 const checkingCancellationRequests = new WeakMap<ProjectCheckingOptions, AbortSignal>();
 
 /** @internal Bind cancellation to one actual Tooling checker options object. */
@@ -5408,6 +5425,10 @@ function openProjectCheckingSession(
   options: ProjectCheckingOptions,
   configuredDispatch?: ConfiguredNativePageDispatch,
 ): Promise<CheckingSession> {
+  const readCheckingView = checkingViewRequests.get(options);
+
+  if (readCheckingView) checkingViewRequests.delete(options);
+
   const captured = captureCheckingModules(modules);
   const selectedModules = captured?.modules ?? modules;
   const root = resolve(options.root ?? process.cwd());
@@ -5436,6 +5457,7 @@ function openProjectCheckingSession(
       population,
       checkedRouteGuardRequests.get(options),
       configuredDispatch,
+      readCheckingView,
     );
 
   return createRouteModeCheckingSession(
@@ -5816,6 +5838,7 @@ async function createCheckingSession(
   routePopulation?: RouteCheckingSelectionPopulation,
   guardRequest?: true | CheckingSession,
   configuredDispatch?: ConfiguredNativePageDispatch,
+  readCheckingView = checkingView,
 ): Promise<CheckingSession> {
   const signal = checkingCancellationRequests.get(options);
 
@@ -6026,7 +6049,7 @@ async function createCheckingSession(
               defaultComponent?.kind === "function" ? defaultComponent.name : undefined,
           }
         : undefined;
-    const view = checkingView(
+    const view = readCheckingView(
       module.source,
       module.filename,
       options.allowUnsafeHTML === true,

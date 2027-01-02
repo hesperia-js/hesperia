@@ -289,6 +289,54 @@ export interface CheckingViewOptions {
   readonly nativeEventHandlers?: readonly NativeEventHandlerContext[];
 }
 
+type ParsedCheckingSyntax = Pick<
+  ReturnType<typeof parseAuthoredSyntax>,
+  "program" | "comments" | "errors"
+>;
+
+/** @internal Capture a detached syntax copy for the second view of the same authored input. */
+export function createCheckingViewPair(parse = parseAuthoredSyntax) {
+  const pending = new Map<string, { source: string; syntax: ParsedCheckingSyntax }>();
+
+  return {
+    capture(
+      source: string,
+      filename: string,
+      allowUnsafeHTML: boolean,
+      options?: CheckingViewOptions,
+    ): CheckingView {
+      const parsed = parse(source, filename);
+
+      if (parsed.errors.length === 0) {
+        const { program, comments } = parsed;
+
+        pending.set(filename, {
+          source,
+          syntax: structuredClone({ program, comments, errors: [] }),
+        });
+      } else {
+        pending.delete(filename);
+      }
+
+      return lowerCheckingView(source, filename, allowUnsafeHTML, parsed, options);
+    },
+    reuse(
+      source: string,
+      filename: string,
+      allowUnsafeHTML: boolean,
+      options?: CheckingViewOptions,
+    ): CheckingView {
+      const captured = pending.get(filename);
+
+      pending.delete(filename);
+
+      const parsed = captured?.source === source ? captured.syntax : parse(source, filename);
+
+      return lowerCheckingView(source, filename, allowUnsafeHTML, parsed, options);
+    },
+  };
+}
+
 /** Preserve author expressions while replacing JSX syntax with typed checking calls. */
 export function checkingView(
   source: string,
@@ -296,7 +344,22 @@ export function checkingView(
   allowUnsafeHTML: boolean,
   options: CheckingViewOptions = {},
 ): CheckingView {
-  const parsed = parseAuthoredSyntax(source, filename);
+  return lowerCheckingView(
+    source,
+    filename,
+    allowUnsafeHTML,
+    parseAuthoredSyntax(source, filename),
+    options,
+  );
+}
+
+function lowerCheckingView(
+  source: string,
+  filename: string,
+  allowUnsafeHTML: boolean,
+  parsed: ParsedCheckingSyntax,
+  options: CheckingViewOptions = {},
+): CheckingView {
   const diagnostics: CompilerDiagnostic[] = parsed.errors.map((error) => ({
     code: "HES-OXC",
     severity: error.severity === "Warning" ? "warning" : "error",

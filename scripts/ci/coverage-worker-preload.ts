@@ -6,9 +6,8 @@ import { fileURLToPath } from "node:url";
 import { threadId } from "node:worker_threads";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageHits,
   createWorkerCoverageSeedWriter,
-  createCoverageArtifact,
-  writeCoverageFragment,
   type CoverageFile,
   type CoveragePopulation,
 } from "./coverage-collector.ts";
@@ -20,7 +19,10 @@ import {
 } from "./fixtures/coverage-worker-protocol-controls.ts";
 import {
   bindProjectWorkerTiming,
+  observeChildPreload,
+  preloadClock,
   type ProjectWorkerTiming,
+  workerEntrySampler,
 } from "../../tests/tooling/fixtures/project-worker-timing.ts";
 
 type SpawnArrayCommand = Parameters<typeof Bun.spawn>[0];
@@ -396,7 +398,9 @@ function installCompiledWorkerLoader(
 }
 
 function installChildCapture(ownerId: string): void {
+  const started = preloadClock();
   const config = readConfig();
+  const configured = preloadClock();
 
   if (!/^tooling-project-worker:[a-f0-9-]{36}$/u.test(ownerId)) {
     throw new Error(`Invalid project worker coverage owner: ${ownerId}`);
@@ -426,7 +430,25 @@ function installChildCapture(ownerId: string): void {
 
   installCompiledWorkerLoader(config, capture);
 
+  const invocationId = ownerId.slice("tooling-project-worker:".length);
+  const observe = observeChildPreload(
+    config.captureDirectory,
+    invocationId,
+    started,
+    configured,
+    () =>
+      workerEntrySampler(
+        config.repoPath,
+        config.template.seedCoverage,
+        () => Object.getOwnPropertyDescriptor(globalThis, coverageVariable)?.value,
+      ),
+  );
+
   process.once("exit", () => {
+    observe?.();
+
+    let captured = false;
+
     try {
       const processCoverage = Reflect.get(globalThis, coverageVariable) as
         | Record<string, CoverageFile>
@@ -458,28 +480,19 @@ function installChildCapture(ownerId: string): void {
         }
       }
 
-      const artifact = createCoverageArtifact({
-        repoPath: config.repoPath,
-        kind: "hits",
-        runId: config.runId,
-        ownerId,
-        populationFingerprint: config.template.sourcePopulation.fingerprint,
-        sourcePopulation: config.template.sourcePopulation,
-        coverage,
-      });
-
-      writeCoverageFragment({
+      createAndWriteWorkerCoverageHits({
         directory: config.outputDirectory,
         contextId: "project-worker-hits",
         pid: process.pid,
         threadId,
         repoPath: config.repoPath,
-        artifact,
+        runId: config.runId,
+        ownerId,
         sourcePopulation: config.template.sourcePopulation,
+        coverage,
       });
 
       if (config.template.sourceOutputs.length > 0) {
-        const invocationId = ownerId.slice("tooling-project-worker:".length);
         const receipt: WorkerPackageCaptureReceipt = {
           format: "hesperia-worker-package-capture",
           version: 1,
@@ -501,12 +514,16 @@ function installChildCapture(ownerId: string): void {
           },
         );
       }
+
+      captured = true;
     } catch (error) {
       process.stderr.write(
         `Hesperia project worker coverage capture failed: ${error instanceof Error ? error.message : String(error)}\n`,
       );
 
       process.exitCode = 1;
+    } finally {
+      observe?.(captured);
     }
   });
 }
@@ -840,6 +857,7 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
       ...options?.env,
       HESPERIA_COVERAGE_WORKER_OWNER_ID: ownerId,
     };
+    const collectPreload = timing?.observePreload(config.captureDirectory);
     const child = originalSpawn(command, { ...options, env: environment });
 
     record.spawnSucceeded = true;
@@ -883,6 +901,8 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
             sha256: createHash("sha256").update(content).digest("hex"),
           };
         }
+
+        collectPreload?.();
 
         return exitCode;
       }),

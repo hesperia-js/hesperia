@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { generatedPositionFor, originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageHits,
   createAndWriteWorkerCoverageSeed,
   createWorkerCoverageSeedWriter,
   createCoverageArtifact,
@@ -18,11 +19,138 @@ import {
   type CoverageFile,
   type CoverageRunArtifacts,
 } from "../../scripts/ci/coverage-collector.ts";
+import {
+  observeChildPreload,
+  readWorkerEntries,
+  workerEntrySampler,
+} from "../tooling/fixtures/project-worker-timing.ts";
 
 let roots: string[] = [];
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+async function checkingCounters() {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-worker-marks-"));
+  const source = "packages/compiler/src/checking.ts";
+  const path = resolve(root, source);
+
+  roots.push(root);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(
+    path,
+    "export async function checkProjectModules() { return 1; }\n" +
+      "export function openCheckingProject() { return 2; }\n",
+  );
+
+  const { coverage } = await seedCoverageSources([source], root);
+  const live = structuredClone(coverage);
+  const file = live[path]!;
+  const key = (name: string) =>
+    Object.keys(file.fnMap).find((id) => file.fnMap[id]!.name === name)!;
+
+  return {
+    root,
+    coverage,
+    live,
+    file,
+    check: key("checkProjectModules"),
+    open: key("openCheckingProject"),
+  };
+}
+
+test("worker counters keep coalesced entries together across an interrupted write", async () => {
+  const { root, coverage, live, file, check, open } = await checkingCounters();
+  const slot = new Uint32Array(30);
+  const sample = workerEntrySampler(root, coverage, () => live);
+
+  file.f[open] = 1;
+
+  expect(sample(slot, () => 10.25)).toBe(false);
+
+  file.f[check] = 1;
+  file.f[open] = 2;
+  const before = JSON.stringify(live);
+
+  expect(sample(slot, () => 890.75)).toBe(true);
+  expect(sample(slot, () => 912)).toBe(false);
+  expect(JSON.stringify(live)).toBe(before);
+  expect(readWorkerEntries(slot)).toStrictEqual([
+    { stage: "child.sample", afterMs: 10, byMs: 891, marks: ["check", "open2"] },
+  ]);
+
+  // The observer was interrupted before it could publish the next group's hit mask.
+  slot.set([913, 992], 9);
+
+  expect(readWorkerEntries(slot)).toEqual(readWorkerEntries(slot.subarray(0, 9)));
+  expect(readWorkerEntries(slot.subarray(0, 8))).toEqual([]);
+  expect(readWorkerEntries(slot.subarray(0, 6))).toEqual([]);
+});
+
+test("worker counters leave missing, ambiguous and unreadable entries unresolved", async () => {
+  const { root, coverage, live, file, check, open } = await checkingCounters();
+  const slot = new Uint32Array(30);
+  let available = true;
+  const sample = workerEntrySampler(root, coverage, () => {
+    if (!available) throw new Error("unavailable observation");
+
+    return live;
+  });
+
+  expect(sample(slot, () => 250)).toBe(false);
+
+  available = false;
+  file.f[open] = 2;
+
+  expect(sample(slot, () => 500)).toBe(false);
+
+  available = true;
+  file.f[check] = 1;
+  file.fnMap[check] = file.fnMap[open]!;
+
+  expect(sample(slot, () => 750)).toBe(true);
+  expect(readWorkerEntries(slot)).toStrictEqual([
+    { stage: "child.sample", afterMs: null, byMs: 750, marks: ["open2"] },
+  ]);
+
+  const seed = coverage[file.path]!;
+
+  seed.fnMap.other = seed.fnMap[open]!;
+
+  const ambiguous = workerEntrySampler(root, coverage, () => live);
+  const missing = workerEntrySampler(root, coverage, () => undefined);
+
+  expect(ambiguous(new Uint32Array(30), () => 0)).toBe(false);
+  expect(missing(new Uint32Array(30), () => 0)).toBe(false);
+});
+
+test("a missing observation preserves the original worker and failed capture marks", async () => {
+  const { root, coverage } = await checkingCounters();
+  const path = join(root, "timing-sample.bin");
+
+  await writeFile(path, new Uint32Array(30));
+
+  const observe = observeChildPreload(join(root, "captures"), "sample", 0, 0, () =>
+    workerEntrySampler(root, coverage, () => {
+      throw new Error("unavailable counters");
+    }),
+  );
+
+  expect(observe).toBeDefined();
+
+  try {
+    observe?.();
+  } finally {
+    observe?.(false);
+  }
+
+  const data = await readFile(path);
+  const slot = new Uint32Array(Uint8Array.from(data).buffer);
+
+  expect(slot[0]).toBe(process.pid);
+  expect(slot[5]).toBe(4);
+  expect(readWorkerEntries(slot)).toEqual([]);
 });
 
 async function workerSeedFixture() {
@@ -79,6 +207,73 @@ test("worker seed preserves fragment bytes and file identity", async () => {
   expect(basename(combined).endsWith(".json")).toBe(true);
   expect(await readFile(combined)).toEqual(await readFile(separate));
   expect((await readdir(options.directory)).sort()).toEqual(
+    [basename(separate), basename(combined)].sort(),
+  );
+});
+
+test("worker hits preserve fragment bytes and recheck live inputs before publication", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const record = options.coverage[filename]!;
+  const statement = Object.keys(record.s)[0]!;
+
+  record.s[statement] = 1;
+
+  const hits = { ...options, contextId: "project-worker-hits" };
+  const artifact = createCoverageArtifact({
+    ...hits,
+    kind: "hits",
+    populationFingerprint: hits.sourcePopulation.fingerprint,
+  });
+  const separate = writeCoverageFragment({ ...hits, artifact });
+  const combined = createAndWriteWorkerCoverageHits(hits);
+
+  expect(combined).not.toBe(separate);
+  const prefix = "run-1-tooling-project-worker_call-1-project-worker-hits-101-0-";
+
+  expect(basename(combined).startsWith(prefix)).toBe(true);
+  expect(await readFile(combined)).toEqual(await readFile(separate));
+
+  const original = await readFile(filename, "utf8");
+  const changed = original.replace("17", "18");
+
+  await writeFile(filename, changed);
+
+  expect(() => createAndWriteWorkerCoverageHits(hits)).toThrow(
+    "source contents do not match the authored source",
+  );
+  expect(() =>
+    createAndWriteWorkerCoverageHits({
+      ...hits,
+      coverage: {
+        [filename]: {
+          ...record,
+          inputSourceMap: { ...record.inputSourceMap!, sourcesContent: [changed] },
+        },
+      },
+    }),
+  ).toThrow("Coverage source changed after capture");
+
+  await writeFile(filename, original);
+
+  record.s[statement] = -1;
+
+  expect(() => createAndWriteWorkerCoverageHits(hits)).toThrow(
+    `has invalid statement ${statement} coverage counter`,
+  );
+
+  record.s[statement] = 1;
+
+  expect(() =>
+    createAndWriteWorkerCoverageHits({
+      ...hits,
+      sourcePopulation: { ...hits.sourcePopulation, fingerprint: "0".repeat(64) },
+    }),
+  ).toThrow("Coverage population fingerprint does not match its source records");
+  expect(() => createAndWriteWorkerCoverageHits({ ...hits, pid: -1 })).toThrow(
+    "Coverage fragment process identity is invalid",
+  );
+
+  expect((await readdir(hits.directory)).sort()).toEqual(
     [basename(separate), basename(combined)].sort(),
   );
 });

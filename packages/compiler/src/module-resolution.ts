@@ -681,6 +681,11 @@ export function canonicalModuleFilename(absolute: string): string {
 
 export let captureGeneratedDeclarationPaths: (session: CheckingSession) => void;
 
+interface RetainedRuntimeCapabilityReads {
+  capturedEntry(filename: string): CapturedModuleSource | undefined;
+  current(): boolean;
+}
+
 /**
  * Resolve dependencies against one build-local capture set. Each observed path is immutable
  * after its first read; distinct dependency paths and manifests are discovered lazily.
@@ -2320,6 +2325,161 @@ export class ModuleResolver {
         `Invalid generated resume checking binding: ${failure.detail}`,
         "cause" in failure ? { cause: failure.cause } : undefined,
       );
+  }
+
+  /**
+   * @internal Retain the cached lookups of one synchronous Runtime capability walk.
+   * @param resolver Browser resolver selected for the build.
+   * @param walk Original analysis, called once with its resolve collaborator.
+   * @returns Original result and, when all requests can be checked without resolving, a receipt.
+   */
+  static retainRuntimeCapabilityReads<T>(
+    resolver: ModuleResolver,
+    walk: (view: Pick<ModuleResolver, "resolve">) => T,
+  ): { value: T; retained?: RetainedRuntimeCapabilityReads } {
+    const genuine = () =>
+      #root in resolver &&
+      Object.getPrototypeOf(resolver) === ModuleResolver.prototype &&
+      resolver.#conditions.has("browser") &&
+      !resolver.#conditions.has("bun") &&
+      runtimeResolverMethods.every(
+        ([name, value]) =>
+          value !== undefined &&
+          !Object.hasOwn(resolver, name) &&
+          Object.getOwnPropertyDescriptor(ModuleResolver.prototype, name)?.value === value,
+      );
+
+    if (!genuine()) return { value: walk(resolver) };
+
+    const cached = (from: string, specifier: string) => {
+      const lexical = resolve(resolver.#root, from);
+      const generated = specifier.startsWith("#")
+        ? undefined
+        : resolver.#generatedImports.get(specifier);
+      const importer = generated ? lexical : resolver.#pathIdentities.get(pathKey(lexical));
+
+      if (importer === undefined) return undefined;
+
+      const key = pathKey(importer) + "\0" + specifier;
+      const result = resolver.#requests.get(key);
+      const edge = resolver.#edges.get(key);
+
+      if (!result || !edge || !Object.isFrozen(edge)) return undefined;
+
+      if (
+        generated &&
+        (result.kind !== "resolved" ||
+          pathKey(result.filename) !== pathKey(resolve(resolver.#root, generated)))
+      )
+        return undefined;
+
+      const source =
+        result.kind === "resolved" ? resolver.#sources.get(pathKey(result.filename)) : undefined;
+
+      if (
+        result.kind === "resolved" &&
+        (!source ||
+          source.filename !== result.filename ||
+          source.source !== result.source ||
+          source.digest !== result.digest)
+      )
+        return undefined;
+
+      return { key, importer, generated, result, edge, source };
+    };
+    const reads = new Map<
+      string,
+      Map<
+        string,
+        NonNullable<ReturnType<typeof cached>> & {
+          value: ModuleResolution;
+        }
+      >
+    >();
+    let count = 0;
+    const remember = (from: string, specifier: string, result: ModuleResolution): boolean => {
+      let requests = reads.get(from);
+
+      if (!requests) {
+        requests = new Map();
+        reads.set(from, requests);
+      }
+
+      const prior = requests.get(specifier);
+
+      if (prior) return prior.result === result && sameRuntimeResolution(prior.value, result);
+
+      const observed = cached(from, specifier);
+
+      if (++count > 4096 || !observed || observed.result !== result) return false;
+
+      const copy =
+        result.kind === "resolved"
+          ? { ...result, provenance: copyModuleResolutionProvenanceV2(result.provenance) }
+          : { ...result };
+
+      requests.set(specifier, { ...observed, value: copy });
+
+      return true;
+    };
+    let complete = true;
+    const value = walk({
+      resolve(from, specifier) {
+        const result = resolver.resolve(from, specifier);
+
+        if (complete) {
+          try {
+            complete = remember(from, specifier, result);
+          } catch {
+            complete = false;
+          }
+        }
+
+        return result;
+      },
+    });
+
+    if (!complete) return { value };
+
+    return {
+      value,
+      retained: {
+        capturedEntry(filename) {
+          if (!genuine()) return undefined;
+
+          const importer = resolver.#pathIdentities.get(pathKey(resolve(filename)));
+
+          return importer === undefined ? undefined : resolver.#sources.get(pathKey(importer));
+        },
+        current() {
+          if (!genuine()) return false;
+
+          try {
+            for (const [from, requests] of reads) {
+              for (const [specifier, prior] of requests) {
+                const found = cached(from, specifier);
+
+                if (
+                  !found ||
+                  found.key !== prior.key ||
+                  found.importer !== prior.importer ||
+                  found.generated !== prior.generated ||
+                  found.result !== prior.result ||
+                  found.edge !== prior.edge ||
+                  found.source !== prior.source ||
+                  !sameRuntimeResolution(prior.value, found.result)
+                )
+                  return false;
+              }
+            }
+          } catch {
+            return false;
+          }
+
+          return true;
+        },
+      },
+    };
   }
 
   /** Capture a compiler-selected module entry without inventing a project package override. */
@@ -4048,6 +4208,34 @@ export class ModuleResolver {
 
     return canonical;
   }
+}
+
+const runtimeResolverMethods = [
+  "resolve",
+  "resolveGeneratedEntry",
+  "pathIdentity",
+  "captureCompilerEntry",
+].map(
+  (name) => [name, Object.getOwnPropertyDescriptor(ModuleResolver.prototype, name)?.value] as const,
+);
+
+function sameRuntimeResolution(left: ModuleResolution, right: ModuleResolution): boolean {
+  if (left.kind === "failure")
+    return (
+      right.kind === "failure" &&
+      left.code === right.code &&
+      left.from === right.from &&
+      left.specifier === right.specifier &&
+      left.message === right.message
+    );
+
+  return (
+    right.kind === "resolved" &&
+    left.filename === right.filename &&
+    left.source === right.source &&
+    left.digest === right.digest &&
+    sameModuleResolutionProvenanceV2(left.provenance, right.provenance)
+  );
 }
 
 /** @internal Use the genuine class implementation for private resolver cache access. */

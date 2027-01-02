@@ -51,6 +51,7 @@ export { collectMarkupSvgFacts, type SvgAdvisoryFacts } from "./svg-advisory-fac
 export type { CompilerDiagnostic } from "./ir.ts";
 export {
   checkProjectModules,
+  createConfiguredCheckingViewPair,
   openCheckingProject,
   readCheckedRouteAnalyses,
   requestCheckingCancellation,

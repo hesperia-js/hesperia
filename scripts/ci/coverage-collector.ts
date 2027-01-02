@@ -1284,10 +1284,14 @@ function validateArtifactRecords(
       throw new Error(`Coverage owner transform identity does not match ${source}`);
     }
 
-    const authoredPath = resolve(root, source.replaceAll("/", sep));
-    const authoredSource = readFileSync(authoredPath, "utf8");
+    // Newly constructed artifacts check the embedded text against the same live read
+    // used for the required population digest. Other callers also validate records alone.
+    if (!createdOwners) {
+      const authoredPath = resolve(root, source.replaceAll("/", sep));
+      const authoredSource = readFileSync(authoredPath, "utf8");
 
-    validateEmbeddedSource(coverage, authoredSource, source);
+      validateEmbeddedSource(coverage, authoredSource, source);
+    }
 
     if (artifact.kind === "seed" && hasHits(coverage)) {
       throw new Error(`Coverage seed contains executed hits for ${source}`);
@@ -1329,11 +1333,11 @@ function validateArtifactPopulation(
     const authoredPath = expected.get(source)!;
     const authoredSource = readFileSync(authoredPath, "utf8");
 
+    validateEmbeddedSource(coverage, authoredSource, source);
+
     if (sha256(authoredSource) !== populationFile.sourceSha256) {
       throw new Error(`Coverage source changed after capture: ${source}`);
     }
-
-    validateEmbeddedSource(coverage, authoredSource, source);
   }
 
   if (artifact.population !== undefined) {
@@ -1359,7 +1363,10 @@ export function createCoverageArtifact(options: {
   readonly sourcePopulation?: CoveragePopulation;
   readonly coverage: Record<string, CoverageFile>;
 }): CoverageArtifact {
-  if (options.population === undefined && options.sourcePopulation === undefined) {
+  const embeddedPopulation = options.population;
+  const population = embeddedPopulation ?? options.sourcePopulation;
+
+  if (population === undefined) {
     throw new Error("Coverage artifact creation requires a population manifest");
   }
 
@@ -1373,25 +1380,19 @@ export function createCoverageArtifact(options: {
     ownerId: options.ownerId,
     platform: process.platform,
     populationFingerprint: options.populationFingerprint,
-    ...(options.population === undefined ? {} : { population: options.population }),
+    ...(embeddedPopulation === undefined ? {} : { population: embeddedPopulation }),
     ownerFiles,
     coverage: options.coverage,
   };
   const records = validateArtifactRecords(artifact, root, ownerFiles);
-  const population = options.population ?? options.sourcePopulation;
 
-  if (population) {
-    validatePopulation(population);
+  validatePopulation(population);
 
-    const expected = new Map(
-      population.files.map((file) => [
-        file.source,
-        resolve(root, file.source.replaceAll("/", sep)),
-      ]),
-    );
+  const expected = new Map(
+    population.files.map((file) => [file.source, resolve(root, file.source.replaceAll("/", sep))]),
+  );
 
-    validateArtifactPopulation(artifact, records, population, expected);
-  }
+  validateArtifactPopulation(artifact, records, population, expected);
 
   return artifact;
 }
@@ -3316,21 +3317,24 @@ export function writeCoverageFragment(
   return publishCoverageFragment(options, options.artifact);
 }
 
-export function createAndWriteWorkerCoverageSeed(
-  options: CoverageFragmentLocation & {
-    readonly repoPath: string;
-    readonly runId: string;
-    readonly ownerId: string;
-    readonly sourcePopulation: CoveragePopulation;
-    readonly coverage: Record<string, CoverageFile>;
-  },
+interface WorkerCoverageFragmentOptions extends CoverageFragmentLocation {
+  readonly repoPath: string;
+  readonly runId: string;
+  readonly ownerId: string;
+  readonly sourcePopulation: CoveragePopulation;
+  readonly coverage: Record<string, CoverageFile>;
+}
+
+function createAndWriteWorkerCoverage(
+  options: WorkerCoverageFragmentOptions,
+  kind: "seed" | "hits",
 ): string {
   const { directory, contextId, pid, threadId } = options;
   const { repoPath, runId, ownerId, sourcePopulation, coverage } = options;
   const location = { directory, contextId, pid, threadId };
   const artifact = createCoverageArtifact({
     repoPath,
-    kind: "seed",
+    kind,
     runId,
     ownerId,
     populationFingerprint: sourcePopulation.fingerprint,
@@ -3338,10 +3342,18 @@ export function createAndWriteWorkerCoverageSeed(
     coverage,
   });
 
-  // The just-created seed passed the live record and population checks in this call.
+  // The just-created fragment passed the live record and population checks in this call.
   validateFragmentIdentity(location);
 
   return publishCoverageFragment(location, artifact);
+}
+
+export function createAndWriteWorkerCoverageSeed(options: WorkerCoverageFragmentOptions): string {
+  return createAndWriteWorkerCoverage(options, "seed");
+}
+
+export function createAndWriteWorkerCoverageHits(options: WorkerCoverageFragmentOptions): string {
+  return createAndWriteWorkerCoverage(options, "hits");
 }
 
 function freezeWorkerTemplate(value: unknown): void {

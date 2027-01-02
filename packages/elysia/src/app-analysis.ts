@@ -385,13 +385,19 @@ async function checkPublicClientAssociations(
       );
   }
 
+  // Reuse only the checker's symbol for an identical callee in this analysis. The call
+  // pass still resolves live declaration paths and checks the client against this App.
+  const callSymbols = new Map<Node, Symbol | null>();
+
   for (const reference of factoryReferences) {
+    const resolved = (await resolvePackageFunctionSymbol(input, reference)) ?? null;
     const origin = await packageFunctionOrigin(
       input,
       reference,
       "@hesperia/elysia",
       "withAeolia",
       new Set(),
+      resolved,
     );
 
     if (origin === "verified" && !isSupportedFactoryReference(reference))
@@ -399,6 +405,14 @@ async function checkPublicClientAssociations(
         "withAeolia is referenced outside a direct call, immutable alias, or module export. " +
         "The checker cannot establish the App association for that factory value."
       );
+
+    const parent = reference.parent;
+
+    if (
+      parent.kind === SyntaxKind.CallExpression &&
+      (parent as CallExpressionNode).expression === reference
+    )
+      callSymbols.set(reference, resolved);
   }
 
   for (const call of calls) {
@@ -408,6 +422,7 @@ async function checkPublicClientAssociations(
       "@hesperia/elysia",
       "withAeolia",
       new Set(),
+      callSymbols.get(call.expression),
     );
 
     if (factoryOrigin === "none") continue;
@@ -531,12 +546,23 @@ async function symbolReferencesPublicFactory(
   return false;
 }
 
+async function resolvePackageFunctionSymbol(
+  input: PluginProjectInput,
+  expression: Node,
+): Promise<Symbol | undefined> {
+  const checker = input.types.checker;
+  const symbol = await checker.getSymbolAtLocation(expression);
+
+  return symbol ? resolveAliases(checker, symbol) : undefined;
+}
+
 async function packageFunctionOrigin(
   input: PluginProjectInput,
   expression: Node,
   packageName: string,
   functionName: string,
   seen: Set<number>,
+  checked?: Symbol | null,
 ): Promise<PackageFunctionOrigin> {
   if (
     expression.kind === SyntaxKind.ParenthesizedExpression ||
@@ -553,8 +579,8 @@ async function packageFunctionOrigin(
       seen,
     );
 
-  const symbol = await input.types.checker.getSymbolAtLocation(expression);
-  const resolved = symbol ? await resolveAliases(input.types.checker, symbol) : undefined;
+  const resolved =
+    checked === undefined ? await resolvePackageFunctionSymbol(input, expression) : checked;
 
   if (!resolved) return "none";
 

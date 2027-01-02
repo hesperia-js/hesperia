@@ -58,6 +58,7 @@ import {
   checkedRouteModeSession,
   analyzeCheckedStaticPageDimensions,
   checkProjectModules,
+  createConfiguredCheckingViewPair,
   checkedRenderPair,
   capturePreparedNativeResolution,
   captureBrowserModuleBindings,
@@ -246,6 +247,7 @@ import {
 } from "./configuration.ts";
 import {
   buildRouteGuards,
+  checkRouteRuntimeCapabilities,
   readPublishedRouteGuardBuildOrigin,
   routeFilesFromManifest,
   type PublishedRouteGuard,
@@ -5638,12 +5640,15 @@ async function prepareBuildLocalAttempt(
     );
   }
 
-  const runtimeDiagnostics = analyzeBrowserCapabilities(
-    [...[...sources].map(([filename, source]) => ({ filename, source })), runtimeEntry],
-    root,
-    resolution,
-    [runtimeEntry.filename],
-  );
+  const runtimeModules = [...sources].map(([filename, source]) => ({ filename, source }));
+  const runtimeCheck = productionTarget
+    ? checkRouteRuntimeCapabilities(root, runtimeModules, resolution, runtimeEntry)
+    : undefined;
+  const runtimeDiagnostics = runtimeCheck
+    ? runtimeCheck.diagnostics
+    : analyzeBrowserCapabilities([...runtimeModules, runtimeEntry], root, resolution, [
+        runtimeEntry.filename,
+      ]);
   const diagnostics = [
     ...runtimeDiagnostics,
     ...(configured?.diagnostics ?? []),
@@ -5692,6 +5697,7 @@ async function prepareBuildLocalAttempt(
     checkedRoutes: configured.routeAnalyses,
     runtimeModule: projectRuntimeModule,
     runtimeEntry,
+    ...(runtimeCheck?.receipt ? { runtimeCapabilityReceipt: runtimeCheck.receipt } : {}),
   });
 
   diagnostics.push(...routeBuild.diagnostics);
@@ -28134,24 +28140,29 @@ async function configuredCompilation(
     );
 
   signal?.throwIfAborted();
+  const originalOptions = requestCheckingCancellation(
+    {
+      root,
+      ...configuration,
+      documentShell: true,
+      browserTarget: false,
+      resolution,
+      resolutionOverrides: configuration.resolutionOverrides,
+      additionalFiles,
+      checkingRoots,
+      ...(filesystemPrimary?.routeCheckingSelections.length
+        ? { routeSelections: filesystemPrimary.routeCheckingSelections }
+        : {}),
+    },
+    signal,
+  );
+  const checkingViewPair = filesystem ? undefined : createConfiguredCheckingViewPair();
+
+  checkingViewPair?.capture(originalOptions);
+
   const originalChecking = await checkProjectModules(
     [...prepared.sources].map(([filename, source]) => ({ filename, source: source.current })),
-    requestCheckingCancellation(
-      {
-        root,
-        ...configuration,
-        documentShell: true,
-        browserTarget: false,
-        resolution,
-        resolutionOverrides: configuration.resolutionOverrides,
-        additionalFiles,
-        checkingRoots,
-        ...(filesystemPrimary?.routeCheckingSelections.length
-          ? { routeSelections: filesystemPrimary.routeCheckingSelections }
-          : {}),
-      },
-      signal,
-    ),
+    originalOptions,
   );
 
   signal?.throwIfAborted();
@@ -28596,6 +28607,7 @@ async function configuredCompilation(
           filesystemPrimary?.diagnostics ?? [],
         );
 
+      checkingViewPair?.reuse(checkingOptions);
       rootSession = await openCheckingProject(checkingModules, checkingOptions);
     }
     ownedSessions.push(rootSession);
