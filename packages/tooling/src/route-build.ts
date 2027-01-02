@@ -41,6 +41,9 @@ export interface RouteBuildOptions {
   readonly resolution?: ModuleResolver;
   /** Compiler-issued analyses retained by the project's checking owner. */
   readonly checkedRoutes?: ReadonlyMap<string, RouteAnalysisResult>;
+
+  /** Single-use Runtime capability proof from this production browser build. @internal */
+  readonly runtimeCapabilityReceipt?: RuntimeCapabilityReceipt;
   /** Exact startup-selected Runtime resolution supplied by the owning project build. */
   readonly runtimeEntry?: Extract<
     ReturnType<ModuleResolver["resolve"]>,
@@ -214,6 +217,59 @@ class RouteCapabilityError extends Error {
   }
 }
 
+declare const runtimeCapabilityReceiptBrand: unique symbol;
+
+interface RuntimeCapabilityReceipt {
+  readonly [runtimeCapabilityReceiptBrand]: true;
+}
+
+const runtimeCapabilityReceipts = new WeakMap<
+  RuntimeCapabilityReceipt,
+  {
+    root: string;
+    modules: readonly RouteSourceModule[];
+    entry: SelectedRuntimeEntry;
+    filename: string;
+    source: string;
+    digest: string;
+    resolution: ModuleResolver;
+    retained: NonNullable<
+      ReturnType<typeof ModuleResolver.retainRuntimeCapabilityReads>["retained"]
+    >;
+  }
+>();
+
+/** @internal Check the production browser Runtime and retain an empty result for the owning build. */
+export function checkRouteRuntimeCapabilities(
+  root: string,
+  modules: readonly RouteSourceModule[],
+  resolution: ModuleResolver,
+  entry: SelectedRuntimeEntry,
+): { diagnostics: readonly CapabilityDiagnostic[]; receipt?: RuntimeCapabilityReceipt } {
+  const snapshot = modules.map(({ filename, source }) => ({ filename, source }));
+  const { value: diagnostics, retained } = ModuleResolver.retainRuntimeCapabilityReads(
+    resolution,
+    (view) => analyzeBrowserCapabilities([...snapshot, entry], root, view, [entry.filename]),
+  );
+
+  if (diagnostics.length || !retained) return { diagnostics };
+
+  const receipt = Object.freeze({}) as RuntimeCapabilityReceipt;
+
+  runtimeCapabilityReceipts.set(receipt, {
+    root,
+    modules: snapshot,
+    entry,
+    filename: entry.filename,
+    source: entry.source,
+    digest: entry.digest,
+    resolution,
+    retained,
+  });
+
+  return { diagnostics, receipt };
+}
+
 /**
  * Bundle scanner-selected route guards from one immutable source snapshot. Each route is built in
  * its own Bun virtual graph, so shared helper files can retain different selected declarations.
@@ -236,18 +292,47 @@ export async function buildRouteGuards(
       "production",
     );
   const runtimeEntry = selectRuntimeEntry(input, options, resolution);
+  const receipt = options.runtimeCapabilityReceipt;
+  const priorRuntime = receipt && runtimeCapabilityReceipts.get(receipt);
+
+  if (receipt) runtimeCapabilityReceipts.delete(receipt);
+
+  const retained =
+    priorRuntime &&
+    runtimeEntry &&
+    priorRuntime.entry === runtimeEntry &&
+    priorRuntime.filename === runtimeEntry.filename &&
+    priorRuntime.source === runtimeEntry.source &&
+    priorRuntime.digest === runtimeEntry.digest &&
+    priorRuntime.root === options.root &&
+    priorRuntime.resolution === resolution &&
+    priorRuntime.modules.length === input.modules.length &&
+    priorRuntime.modules.every(
+      (module, index) =>
+        module.filename === input.modules[index]!.filename &&
+        module.source === input.modules[index]!.source,
+    )
+      ? priorRuntime.retained
+      : undefined;
+  let routingCaptureUnchanged = false;
 
   try {
-    resolution.captureCompilerEntry(Bun.resolveSync("hesperia/routing", import.meta.dir));
+    const filename = Bun.resolveSync("hesperia/routing", import.meta.dir);
+    const prior = retained?.capturedEntry(filename);
+    const captured = resolution.captureCompilerEntry(filename);
+
+    routingCaptureUnchanged = prior !== undefined && prior === captured;
   } catch {
     // The route bundle reports a compiler routing entry failure against its route filename.
   }
 
   const runtimeDiagnostics: RouteDiagnostic[] = runtimeEntry
     ? [
-        ...analyzeBrowserCapabilities([...input.modules, runtimeEntry], options.root, resolution, [
-          runtimeEntry.filename,
-        ]),
+        ...(routingCaptureUnchanged && retained?.current()
+          ? []
+          : analyzeBrowserCapabilities([...input.modules, runtimeEntry], options.root, resolution, [
+              runtimeEntry.filename,
+            ])),
       ]
     : [
         {

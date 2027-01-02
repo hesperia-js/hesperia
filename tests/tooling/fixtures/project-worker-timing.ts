@@ -139,21 +139,21 @@ const phaseCalls = new Set<WorkerCall>(["reload.second.production", "refuse-host
 // The coordinates are authored Istanbul statement starts on signed #400.
 const phaseSites = [
   ["tooling/src/project-worker.ts", 489, 22], // after loader, before request read
-  ["tooling/src/project.ts", 5382, 24], // actual project configuration
-  ["tooling/src/project.ts", 5384, 2], // config returned
-  ["tooling/src/project.ts", 4637, 16], // authored source discovery
-  ["tooling/src/project.ts", 4663, 18], // initial file walk returned
-  ["tooling/src/project.ts", 4693, 2], // import loop returned
-  ["tooling/src/project.ts", 27538, 33], // plugin source/config preparation
-  ["tooling/src/project.ts", 27563, 2], // import preparation and transforms returned
-  ["tooling/src/project.ts", 28158, 27], // authored checking entered
-  ["tooling/src/project.ts", 28163, 2], // authored checking returned
-  ["tooling/src/project.ts", 28606, 6], // final native checking entered
-  ["tooling/src/project.ts", 28608, 4], // final session owned
-  ["tooling/src/project.ts", 29684, 33], // browser compiler emission
-  ["tooling/src/project.ts", 29688, 6], // browser compiler emission returned
-  ["tooling/src/project.ts", 6376, 17], // actual browser Bun.build
-  ["tooling/src/project.ts", 6641, 2], // Bun.build returned
+  ["tooling/src/project.ts", 5383, 24], // actual project configuration
+  ["tooling/src/project.ts", 5385, 2], // config returned
+  ["tooling/src/project.ts", 4638, 16], // authored source discovery
+  ["tooling/src/project.ts", 4664, 18], // initial file walk returned
+  ["tooling/src/project.ts", 4694, 2], // import loop returned
+  ["tooling/src/project.ts", 27543, 33], // plugin source/config preparation
+  ["tooling/src/project.ts", 27568, 2], // import preparation and transforms returned
+  ["tooling/src/project.ts", 28163, 27], // authored checking entered
+  ["tooling/src/project.ts", 28168, 2], // authored checking returned
+  ["tooling/src/project.ts", 28611, 6], // final native checking entered
+  ["tooling/src/project.ts", 28613, 4], // final session owned
+  ["tooling/src/project.ts", 29689, 33], // browser compiler emission
+  ["tooling/src/project.ts", 29693, 6], // browser compiler emission returned
+  ["tooling/src/project.ts", 6381, 17], // actual browser Bun.build
+  ["tooling/src/project.ts", 6646, 2], // Bun.build returned
 ] as const;
 
 const phasePairs = [

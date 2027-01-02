@@ -247,6 +247,7 @@ import {
 } from "./configuration.ts";
 import {
   buildRouteGuards,
+  checkRouteRuntimeCapabilities,
   readPublishedRouteGuardBuildOrigin,
   routeFilesFromManifest,
   type PublishedRouteGuard,
@@ -5639,12 +5640,15 @@ async function prepareBuildLocalAttempt(
     );
   }
 
-  const runtimeDiagnostics = analyzeBrowserCapabilities(
-    [...[...sources].map(([filename, source]) => ({ filename, source })), runtimeEntry],
-    root,
-    resolution,
-    [runtimeEntry.filename],
-  );
+  const runtimeModules = [...sources].map(([filename, source]) => ({ filename, source }));
+  const runtimeCheck = productionTarget
+    ? checkRouteRuntimeCapabilities(root, runtimeModules, resolution, runtimeEntry)
+    : undefined;
+  const runtimeDiagnostics = runtimeCheck
+    ? runtimeCheck.diagnostics
+    : analyzeBrowserCapabilities([...runtimeModules, runtimeEntry], root, resolution, [
+        runtimeEntry.filename,
+      ]);
   const diagnostics = [
     ...runtimeDiagnostics,
     ...(configured?.diagnostics ?? []),
@@ -5693,6 +5697,7 @@ async function prepareBuildLocalAttempt(
     checkedRoutes: configured.routeAnalyses,
     runtimeModule: projectRuntimeModule,
     runtimeEntry,
+    ...(runtimeCheck?.receipt ? { runtimeCapabilityReceipt: runtimeCheck.receipt } : {}),
   });
 
   diagnostics.push(...routeBuild.diagnostics);
