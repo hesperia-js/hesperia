@@ -90,7 +90,25 @@ function matchSegments(
   if (segment.kind === "rest" || segment.kind === "optional-rest") {
     const allowEmpty = segment.kind === "optional-rest";
 
-    for (let end = path.length; end >= ui + (allowEmpty ? 0 : 1); end--) {
+    const next = pi + 1 < pattern.length ? pattern[pi + 1] : undefined;
+    let maxEnd = path.length;
+
+    if (!prefix) {
+      for (let index = pattern.length - 1; index > pi; index--) {
+        const suffix = pattern[index]!;
+
+        if (suffix.kind !== "static" && suffix.kind !== "param") break;
+
+        maxEnd--;
+
+        if (maxEnd < ui || (suffix.kind === "static" && suffix.value !== path[maxEnd])) return null;
+      }
+    }
+
+    for (let end = maxEnd; end >= ui + (allowEmpty ? 0 : 1); end--) {
+      if (next?.kind === "static" && (end < path.length ? next.value !== path[end] : !prefix))
+        continue;
+
       const captured = path.slice(ui, end);
       const result = matchSegments(
         pattern,
@@ -105,6 +123,12 @@ function matchSegments(
     }
 
     return null;
+  }
+
+  if (segment.kind === "optional" && !prefix && path.length > 0) {
+    const last = pattern[pattern.length - 1]!;
+
+    if (last.kind === "static" && last.value !== path[path.length - 1]) return null;
   }
 
   if (ui < path.length) {
