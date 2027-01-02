@@ -1595,6 +1595,44 @@ test("browser bindings retain the selected executable package graph separately f
       expect(executableModules[1]!.requests).toStrictEqual([]);
       expect(await retainBrowserModuleBindings(session, result.capture)).toBe(true);
       expect(await retainBrowserModuleBindings(session, result.capture)).toBe(false);
+
+      const revisedTypes = 'export declare const label: "actual";';
+
+      await writeFile(declaration, revisedTypes);
+      const { session: revised } = await open(true);
+
+      try {
+        expect(revised.project).not.toBe(project);
+        expect(await retainBrowserModuleBindings(revised, result.capture)).toBe(false);
+        expect((await readIssuedBrowserModuleBindings(revised, result.capture)).kind).toBe(
+          "unproved",
+        );
+
+        const revisedResult = await captureBrowserModuleBindings({ session: revised });
+
+        if (revisedResult.kind !== "complete")
+          throw new Error(JSON.stringify(revisedResult.issues));
+
+        const revisedRead = await readIssuedBrowserModuleBindings(revised, revisedResult.capture);
+
+        if (revisedRead.kind !== "complete") throw new Error(JSON.stringify(revisedRead.issues));
+
+        expect(
+          programPopulation.find(
+            (row) => normalizeFilename(row.filename) === normalizeFilename(declaration),
+          )?.sourceDigest,
+        ).toBe("sha256-" + createHash("sha256").update(types).digest("hex"));
+        expect(
+          revisedRead.evidence.programPopulation.find(
+            (row) => normalizeFilename(row.filename) === normalizeFilename(declaration),
+          )?.sourceDigest,
+        ).toBe("sha256-" + createHash("sha256").update(revisedTypes).digest("hex"));
+        expect(await retainBrowserModuleBindings(revised, revisedResult.capture)).toBe(true);
+      } finally {
+        await revised.dispose();
+        await writeFile(declaration, types);
+      }
+
       expect(resolution.resolve(client, "./same-bytes.js").kind).toBe("resolved");
       expect((await readIssuedBrowserModuleBindings(session, result.capture)).kind).toBe(
         "unproved",
@@ -2328,6 +2366,107 @@ test("typing host snapshots isolate appended rows and keep late and delegated re
   expect(empty.observations).toHaveLength(0);
   expect(delegated.snapshot().delegated).toBe(true);
   expect(delegated.ownsClosedObservations(delegated.snapshot().observations)).toBe(false);
+});
+
+test("a browser owner check shares one issuance and reacquires after an input append", async () => {
+  const root = await mkdtemp(join(realpathSync.native(tmpdir()), "hesperia-binding-checkpoint-"));
+
+  try {
+    const { session, snapshot, initialLive } = await openEvidenceSnapshot(root);
+
+    try {
+      const result = Object.getOwnPropertyDescriptor(session, "result");
+      const readCaptured = Object.getOwnPropertyDescriptor(
+        CheckingInputSnapshot.prototype,
+        "captured",
+      )?.get;
+      const program = session.project?.program;
+
+      if (!result?.get || !readCaptured || !program)
+        throw new Error("The real checking session did not expose the expected accessors");
+
+      const getter: () => typeof session.result = result.get;
+      const getCompilerOptions = program.getCompilerOptions;
+      const programMethod = Object.getOwnPropertyDescriptor(program, "getCompilerOptions");
+      const capturedProperty = Object.getOwnPropertyDescriptor(snapshot, "captured");
+      const input = join(root, "late.d.ts");
+      let reads = 0;
+      let settingsReads = 0;
+      let replacementReads = 0;
+      let onSettings: (() => void) | undefined;
+
+      try {
+        Object.defineProperty(snapshot, "captured", {
+          configurable: true,
+          get() {
+            reads++;
+            return readCaptured.call(snapshot);
+          },
+        });
+        Object.defineProperty(program, "getCompilerOptions", {
+          configurable: true,
+          value() {
+            settingsReads++;
+            const callback = onSettings;
+
+            onSettings = undefined;
+            callback?.();
+            return getCompilerOptions.call(program);
+          },
+        });
+
+        const before = session.result;
+
+        expect(reads).toBe(1);
+
+        const stable = readLiveTypingInputCapture(session, { getter, result: before });
+
+        expect(stable?.environment).toBe(initialLive.environment);
+        expect(reads).toBe(1);
+        expect(settingsReads).toBe(1);
+
+        onSettings = () => snapshot.capture(input, "export declare const late: number;");
+
+        const advanced = readLiveTypingInputCapture(session, { getter, result: before });
+
+        expect(advanced?.environment).toBe(initialLive.environment);
+        expect(settingsReads).toBe(2);
+        expect(reads).toBe(2);
+        expect(snapshot.ownsCaptured(before.checkingInputs)).toBe(false);
+        expect(session.result.checkingInputs.at(-1)?.filename).toBe(input);
+
+        const current = session.result;
+        const beforeReplacement = reads;
+
+        onSettings = () => {
+          Object.defineProperty(session, "result", {
+            ...result,
+            get() {
+              replacementReads++;
+              return current;
+            },
+          });
+        };
+
+        expect(readLiveTypingInputCapture(session, { getter, result: current })).toBeUndefined();
+        expect(settingsReads).toBe(3);
+        expect(reads).toBe(beforeReplacement);
+        expect(replacementReads).toBe(0);
+      } finally {
+        Object.defineProperty(session, "result", result);
+
+        if (programMethod) Object.defineProperty(program, "getCompilerOptions", programMethod);
+        else Reflect.deleteProperty(program, "getCompilerOptions");
+
+        if (capturedProperty) Object.defineProperty(snapshot, "captured", capturedProperty);
+        else Reflect.deleteProperty(snapshot, "captured");
+      }
+    } finally {
+      await session.dispose();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("checking snapshots preserve ordered input ownership across SDK and project reads", () => {
