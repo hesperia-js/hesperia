@@ -235,7 +235,11 @@ import {
   seedBrowserInputs,
   selectGraphQLBrowserInputs,
 } from "./graphql-browser.ts";
-import { checkGrpcBrowserInputs, selectGrpcBrowserInputs } from "./grpc-browser.ts";
+import {
+  bindGrpcBrowserRelativeAliases,
+  checkGrpcBrowserInputs,
+  selectGrpcBrowserInputs,
+} from "./grpc-browser.ts";
 import { capturePublicFiles } from "./public-files.ts";
 import {
   projectConfigurationSourceCapture,
@@ -28003,6 +28007,8 @@ async function configuredCompilation(
     configuration.resolutionOverrides.browser,
     initialGeneratedImports,
   );
+
+  if (grpcInputs) bindGrpcBrowserRelativeAliases(grpcInputs, resolution);
 
   browserResolutionInvocations.push(
     Object.freeze({

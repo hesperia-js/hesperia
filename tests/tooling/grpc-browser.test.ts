@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -24,8 +25,10 @@ import {
   selectGraphQLBrowserInputs,
 } from "../../packages/tooling/src/graphql-browser.ts";
 import {
+  bindGrpcBrowserRelativeAliases,
   checkGrpcBrowserInputs,
   selectGrpcBrowserInputs,
+  selectGrpcBrowserRelativeAlias,
   type GrpcBrowserInputs,
 } from "../../packages/tooling/src/grpc-browser.ts";
 import { sourceKey } from "../../packages/tooling/src/utils.ts";
@@ -183,6 +186,201 @@ test("gRPC browser target diagnostics keep relative redirects rejected", async (
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "win32")(
+  "gRPC browser relative aliases require the same native file and exact owning issuer",
+  async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "hesperia-grpc-browser-alias-"));
+
+    try {
+      const root = await realpath(scratch);
+      const owner = join(root, "store", "@bufbuild", "protobuf");
+      const aliases = [
+        join(root, "application", "node_modules", "@bufbuild", "protobuf"),
+        join(root, "adapter", "node_modules", "@bufbuild", "protobuf"),
+      ];
+      const manifest = join(owner, "package.json");
+      const esm = join(owner, "dist", "esm");
+      const manifestSource = '{"name":"@bufbuild/protobuf","version":"2.16.0"}';
+      const cases = [
+        ["registry.js", "codegenv2/file.js"],
+        ["from-binary.js", "codegenv2/file.js"],
+        ["proto-int64.js", "wkt/timestamp.js"],
+      ] as const;
+      const scratchIssuer = join(dirname(aliases[0]!), "foreign", "entry.js");
+      const original = "export const value = 1;\n";
+      const browser = "export const value = 2;\n";
+      const entry = "export {};";
+      const sources = new Map([[scratchIssuer, entry]]);
+      const files = new Map(
+        cases.map(([name]) => {
+          const filename = join(esm, name);
+
+          return [sourceKey(filename), { filename, original, browser }] as const;
+        }),
+      );
+      const inputs: GrpcBrowserInputs = {
+        files,
+        manifests: new Map([
+          ["@bufbuild/protobuf", { filename: manifest, source: manifestSource }],
+        ]),
+      };
+
+      await mkdir(esm, { recursive: true });
+      await mkdir(dirname(scratchIssuer), { recursive: true });
+      await writeFile(manifest, manifestSource);
+      await writeFile(scratchIssuer, entry);
+      await writeFile(join(esm, "index.js"), entry);
+      sources.set(join(esm, "index.js"), entry);
+
+      for (const [name, nested] of cases) {
+        const from = join(esm, nested);
+
+        await mkdir(dirname(from), { recursive: true });
+        await writeFile(from, entry);
+        await writeFile(join(esm, name), original);
+        sources.set(from, entry);
+      }
+
+      for (const alias of aliases) {
+        await mkdir(dirname(alias), { recursive: true });
+        await symlink(owner, alias, "junction");
+      }
+
+      seedBrowserInputs(sources, inputs.files, "gRPC");
+
+      const resolver = new ModuleResolver(root, sources, "production");
+
+      bindGrpcBrowserRelativeAliases(inputs, resolver);
+
+      const fork = resolver.forkWithGeneratedSources(new Map(), new Map());
+
+      for (const [name, nested] of cases) {
+        const filename = join(esm, name);
+        const input = files.get(sourceKey(filename))!;
+
+        for (const alias of aliases) {
+          const aliasEsm = join(alias, "dist", "esm");
+          const candidate = join(aliasEsm, name);
+
+          expect(sourceKey(candidate)).not.toBe(sourceKey(filename));
+          expect(realpathSync.native(candidate)).toBe(realpathSync.native(filename));
+
+          for (const [issuer, request] of [
+            [join(aliasEsm, "index.js"), "./" + name],
+            [join(aliasEsm, nested), "../" + name],
+          ] as const) {
+            expect(selectGrpcBrowserRelativeAlias(inputs, issuer, request, candidate)).toBe(input);
+            expect(fork.resolve(issuer, request)).toMatchObject({
+              kind: "resolved",
+              filename,
+              source: browser,
+            });
+          }
+
+          expect(() =>
+            selectGrpcBrowserRelativeAlias(
+              inputs,
+              join(aliasEsm, "index.js"),
+              "./../esm/" + name,
+              candidate,
+            ),
+          ).toThrow("changed issuer or package");
+        }
+
+        expect(fork.capturedSources.filter((file) => basename(file.filename) === name)).toEqual([
+          expect.objectContaining({ filename, source: browser }),
+        ]);
+        expect(nativeDependencySource({ filename, source: browser }, inputs.files)).toBe(original);
+        expect(await readFile(filename, "utf8")).toBe(original);
+      }
+
+      checkGrpcBrowserInputs(inputs, fork);
+
+      for (const [name] of cases) {
+        const foreignRequest = "../protobuf/dist/esm/" + name;
+
+        expect(() => fork.resolve(scratchIssuer, foreignRequest)).toThrow(
+          "changed issuer or package",
+        );
+      }
+
+      for (const [name] of cases) {
+        const aliasEsm = join(aliases[0]!, "dist", "esm");
+        const candidate = join(aliasEsm, name);
+
+        await writeFile(join(esm, name), browser);
+        expect(() =>
+          selectGrpcBrowserRelativeAlias(
+            inputs,
+            join(aliasEsm, "index.js"),
+            "./" + name,
+            candidate,
+          ),
+        ).toThrow("changed its pinned original");
+      }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "different case-sensitive relative targets retain different resolver captures",
+  async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "hesperia-grpc-browser-distinct-"));
+
+    try {
+      const root = await realpath(scratch);
+      const issuer = join(root, "entry.js");
+      const lower = join(root, "payload.js");
+      const upper = join(root, "Payload.js");
+      const original = "export const value = 0;\n";
+      const browser = "export const value = 1;\n";
+      const body = 'export { value } from "./payload.js";';
+
+      await writeFile(issuer, body);
+      await writeFile(lower, browser);
+      await writeFile(upper, browser);
+      expect(await realpath(lower)).not.toBe(await realpath(upper));
+
+      for (const [name, filename, other, otherFilename] of [
+        ["./payload.js", lower, "./Payload.js", upper],
+        ["./Payload.js", upper, "./payload.js", lower],
+      ] as const) {
+        const sources = new Map([[issuer, body]]);
+        const inputs: GrpcBrowserInputs = {
+          files: new Map([[sourceKey(filename), { filename, original, browser }]]),
+          manifests: new Map(),
+        };
+
+        seedBrowserInputs(sources, inputs.files, "gRPC");
+
+        const normal = new ModuleResolver(root, sources, "production");
+
+        bindGrpcBrowserRelativeAliases(inputs, normal);
+        expect(normal.resolve(issuer, name)).toMatchObject({
+          kind: "resolved",
+          filename,
+          source: browser,
+        });
+        checkGrpcBrowserInputs(inputs, normal);
+
+        const moved = new ModuleResolver(root, sources, "production", { [name]: other });
+
+        bindGrpcBrowserRelativeAliases(inputs, moved);
+        expect(moved.resolve(issuer, name)).toMatchObject({
+          kind: "resolved",
+          filename: otherFilename,
+          source: browser,
+        });
+        expect(() => checkGrpcBrowserInputs(inputs, moved)).toThrow("request changed target");
+      }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
 
 test("gRPC browser preparation requires an absolute authored configuration", async () => {
   const { prepareBrowserInputs } = grpcBrowser();

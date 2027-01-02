@@ -717,6 +717,11 @@ export class ModuleResolver {
 
   readonly #overrides: BrowserResolutionOverrides;
   readonly #generatedImports: Map<string, string>;
+  #browserRelativeSourcePin?: (
+    from: string,
+    specifier: string,
+    candidate: string,
+  ) => { readonly filename: string; readonly source: string } | undefined;
 
   static {
     captureGeneratedDeclarationPaths = (session) => {
@@ -811,6 +816,20 @@ export class ModuleResolver {
       sources: Object.freeze(seeds),
       generatedImports: workerdStringPairs(this.#generatedImports),
     });
+  }
+
+  /** @internal Select previously seeded browser sources for verified relative file aliases. */
+  pinBrowserRelativeSources(
+    select: (
+      from: string,
+      specifier: string,
+      candidate: string,
+    ) => { readonly filename: string; readonly source: string } | undefined,
+  ): void {
+    if (!this.#conditions.has("browser") || this.#requests.size || this.#browserRelativeSourcePin)
+      throw new TypeError("Browser relative source pins require a fresh browser resolver");
+
+    this.#browserRelativeSourcePin = select;
   }
 
   /** Prepare the Bun server's bare-package selections before opening this checker. */
@@ -1438,6 +1457,7 @@ export class ModuleResolver {
     copyMap(this.#declarationOwners, fork.#declarationOwners);
     copyMap(this.#generatedAliasOrigins, fork.#generatedAliasOrigins);
     copyMap(this.#browserModuleFiles, fork.#browserModuleFiles);
+    fork.#browserRelativeSourcePin = this.#browserRelativeSourcePin;
     fork.#resumeChecking = this.#resumeChecking;
     fork.#generatedForkParent = this.#snapshotIdentity;
     const current = () =>
@@ -1961,6 +1981,7 @@ export class ModuleResolver {
 
     copyMap(this.#generatedAliasOrigins, fork.#generatedAliasOrigins);
 
+    fork.#browserRelativeSourcePin = this.#browserRelativeSourcePin;
     fork.#resumeChecking = this.#resumeChecking;
 
     for (const [filename, source] of sources) {
@@ -3209,7 +3230,30 @@ export class ModuleResolver {
         ];
 
     for (const candidate of candidates) {
-      const source = this.captureSourceFromDisk(candidate);
+      const pin = this.#browserRelativeSourcePin?.(from, specifier, candidate);
+      let source: CapturedModuleSource | undefined;
+
+      if (pin) {
+        const prior = this.#sources.get(pathKey(this.pathIdentity(candidate)));
+
+        source = this.#sources.get(pathKey(pin.filename));
+
+        if (
+          !this.#sources.has(pathKey(from)) ||
+          !source ||
+          source.filename !== pin.filename ||
+          source.source !== pin.source ||
+          (prior !== undefined && prior !== source)
+        )
+          return failure(
+            "INVALID_PACKAGE_TARGET",
+            from,
+            specifier,
+            "The relative browser source pin conflicts with the captured module",
+          );
+      } else {
+        source = this.captureSourceFromDisk(candidate);
+      }
 
       if (source) {
         const root = this.#bunPackageRoots.get(from);

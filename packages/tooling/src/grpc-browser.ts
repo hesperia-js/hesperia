@@ -1,6 +1,6 @@
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ModuleResolver } from "@hesperia/compiler/tooling";
 import type { ProjectConfiguration } from "./configuration.ts";
@@ -202,6 +202,100 @@ function sameWindowsPackageManifest(expected: string, captured: string): boolean
   }
 }
 
+/** Reuse the selected input only for a verified Windows relative request inside its package. */
+export function selectGrpcBrowserRelativeAlias(
+  inputs: GrpcBrowserInputs,
+  from: string,
+  specifier: string,
+  candidate: string,
+): DependencyInput | undefined {
+  if (
+    process.platform !== "win32" ||
+    !specifier.startsWith(".") ||
+    candidate !== resolve(dirname(from), specifier)
+  )
+    return undefined;
+
+  const name = basename(candidate);
+
+  if (!protobufInputs.some((input) => input === name)) return undefined;
+
+  const input = [...inputs.files.values()].find((file) => basename(file.filename) === name);
+
+  if (!input || sourceKey(candidate) === sourceKey(input.filename)) return undefined;
+
+  const owner = inputs.manifests.get(protobuf);
+
+  if (!owner) return undefined;
+
+  const selected = input.physicalFilename ?? input.filename;
+  let physical: string;
+
+  try {
+    physical = realpathSync.native(selected);
+  } catch {
+    throw new TypeError("The gRPC browser relative alias lost its pinned original");
+  }
+
+  try {
+    if (realpathSync.native(candidate) !== physical) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  const root = resolve(dirname(candidate), "../..");
+  const manifest = resolve(root, "package.json");
+  const issuer = relative(root, from).replaceAll("\\", "/");
+  const request = relative(dirname(from), candidate).replaceAll("\\", "/");
+  const expectedRequest = request.startsWith("../") ? request : "./" + request;
+  let sameIssuer = false;
+  let sameOriginal = false;
+
+  try {
+    const physicalRoot = dirname(realpathSync.native(owner.filename));
+
+    sameIssuer =
+      candidate === resolve(root, "dist/esm", name) &&
+      physical === resolve(physicalRoot, "dist/esm", name) &&
+      issuer.startsWith("dist/esm/") &&
+      issuer.endsWith(".js") &&
+      specifier === expectedRequest &&
+      sameWindowsPackageManifest(owner.filename, manifest) &&
+      realpathSync.native(from) === resolve(physicalRoot, issuer) &&
+      readFileSync(manifest, "utf8") === owner.source;
+
+    sameOriginal =
+      sameIssuer &&
+      statSync(physical).isFile() &&
+      readFileSync(candidate).equals(Buffer.from(input.original)) &&
+      realpathSync.native(candidate) === physical &&
+      realpathSync.native(selected) === physical;
+  } catch {
+    // An unavailable identity or capture cannot authorize the alias.
+  }
+
+  if (!sameIssuer) throw new TypeError("The gRPC browser relative alias changed issuer or package");
+
+  if (!sameOriginal)
+    throw new TypeError("The gRPC browser relative alias changed its pinned original");
+
+  return input;
+}
+
+/** Install the selected adapter's alias proof on its browser resolver before any requests. */
+export function bindGrpcBrowserRelativeAliases(
+  inputs: GrpcBrowserInputs,
+  resolution: ModuleResolver,
+): void {
+  if (process.platform !== "win32") return;
+
+  resolution.pinBrowserRelativeSources((from, specifier, candidate) => {
+    const input = selectGrpcBrowserRelativeAlias(inputs, from, specifier, candidate);
+
+    return input && { filename: input.filename, source: input.browser };
+  });
+}
+
 function packageIssuer(filename: string): string {
   const from = sourceKey(filename);
   const marker = "/node_modules/";
@@ -386,9 +480,21 @@ export function checkGrpcBrowserInputs(
       const requestedPath = resolve(dirname(edge.from), edge.specifier);
       const requestedFile = sourceKey(requestedPath);
       const selected = inputs.files.get(requestedFile);
-      const pinned = selected ?? aliasedPins.get(requestedFile);
+      const resolvedName = basename(edge.resolvedFilename);
+      const resolvedPin =
+        process.platform === "win32" && protobufInputs.some((input) => input === resolvedName)
+          ? inputs.files.get(filename)
+          : undefined;
+      const pinned = selected ?? aliasedPins.get(requestedFile) ?? resolvedPin;
 
-      if (pinned && filename !== sourceKey(pinned.filename)) {
+      if (
+        pinned &&
+        (filename !== sourceKey(pinned.filename) ||
+          (!selected &&
+            resolvedPin === pinned &&
+            selectGrpcBrowserRelativeAlias(inputs, edge.from, edge.specifier, requestedPath) !==
+              pinned))
+      ) {
         const input = protobufInputs.find((name) => name === basename(pinned.filename)) ?? "other";
         const expected = pinned.physicalFilename ?? pinned.filename;
         const actual = resolution.capturedSources.find(
