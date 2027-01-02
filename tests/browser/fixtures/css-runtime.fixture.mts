@@ -18,7 +18,37 @@ type Failure = { readonly name: string; readonly kind?: string; readonly message
 
 type RevisionOutcome = { readonly status: string; readonly kind?: string };
 
-interface CssRuntimeHarness {
+interface RetainedStyleSample {
+  readonly sameLink: boolean;
+  readonly sameSheet: boolean;
+  readonly sameNode: boolean;
+  readonly reflected: string;
+  readonly liveMedia: string;
+  readonly color: string;
+}
+
+export interface RetainedStylePublication {
+  readonly before: RetainedStyleSample;
+  readonly published: RetainedStyleSample;
+  readonly peerOnly: {
+    readonly sameSheet: boolean;
+    readonly liveMedia: string;
+    readonly color: string;
+  };
+  readonly probes: readonly string[];
+  readonly intercepted: number;
+  readonly oldLinkDetached: boolean;
+  readonly firstDetached: boolean;
+  readonly peerDetached: boolean;
+  readonly remainingLinks: number;
+  readonly effects: readonly string[];
+  readonly faults: readonly Failure[];
+  readonly unhandled: readonly string[];
+}
+
+export interface CssRuntimeHarness {
+  publishRetainedWithShadowedMedia(): Promise<RetainedStylePublication>;
+
   mountDirect(target: Element, name: string): void;
 
   mountBlue(target: Element, name: string): void;
@@ -250,7 +280,9 @@ const DirectRed = defineComponent((owner) => {
 
   const node = button(owner, name);
 
-  createClient(owner).effect(() => effects.push(`${name}:${node.parentElement?.id ?? "detached"}`));
+  createClient(owner).effect(() => {
+    effects.push(`${name}:${node.parentElement?.id ?? "detached"}`);
+  });
 
   return [`new range ${name}:`, node];
 });
@@ -291,7 +323,14 @@ const ConditionalShell = defineComponent((owner) => {
     class: "css-red-node",
   });
 
-  if (nextConditionalChild) shell.append(component(owner, ConditionalBlue, {}));
+  if (nextConditionalChild) {
+    const child = component(owner, ConditionalBlue, {});
+
+    if (!(child instanceof DocumentFragment))
+      throw new Error("The conditional child must render a region fragment");
+
+    shell.append(child);
+  }
 
   return shell;
 });
@@ -337,7 +376,12 @@ const Nested = defineComponent((owner) => {
 
   const section = element(owner, "section", { id: "nested-css-root" });
 
-  section.append(component(owner, ChildRed, {}));
+  const child = component(owner, ChildRed, {});
+
+  if (!(child instanceof DocumentFragment))
+    throw new Error("The nested child must render a region fragment");
+
+  section.append(child);
 
   return section;
 });
@@ -396,6 +440,175 @@ const nextRevisionPlan = plan([
 ]);
 
 window.__cssRuntimeHarness = {
+  async publishRetainedWithShadowedMedia() {
+    const harness = window.__cssRuntimeHarness;
+    const firstTarget = document.querySelector("#first-target")!;
+    const peerTarget = document.querySelector("#second-target")!;
+    const name = "retained-revision";
+    const peerRuntime = createInternalStyleRuntime(nextRevisionPlan);
+    const peerRoot: { owner?: Owner } = {};
+    const Peer = defineComponent((owner) => {
+      peerRoot.owner = rootOwnerOf(owner);
+
+      peerRuntime.bindStyles(owner, ids.rootRed);
+
+      return button(owner, "retained-peer");
+    });
+
+    peerRuntime.bindEntry(Peer, ids.redEntry);
+    harness.mountDirect(firstTarget, name);
+
+    let peerApp: MountedApplication | undefined;
+    let hold: { release(): void } | undefined;
+    let revision: import("hesperia/runtime").PreparedStyleRevision | undefined;
+
+    try {
+      if ((await harness.settle(name)) !== "resolved") throw new Error("Initial stylesheet failed");
+
+      const original = document.head.querySelector<HTMLLinkElement>('link[href="/css/red.css"]');
+      const first = firstTarget.querySelector<HTMLButtonElement>(".css-red-node");
+
+      if (!original || !first) throw new Error("Missing initial stylesheet or node");
+
+      first.textContent = "retained state";
+      peerApp = mount(peerTarget, Peer, {}, { onError: onError("retained-peer") });
+
+      await peerApp.settled();
+
+      const peer = peerRoot.owner;
+      const peerNode = peerTarget.querySelector<HTMLButtonElement>(".css-red-node");
+      const findLink = () =>
+        document.head.querySelector<HTMLLinkElement>('link[href="/css/red-next.css"]');
+      const link = findLink();
+      const sheet = link?.sheet;
+      const list = sheet?.media;
+      const platform = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText");
+
+      if (!peer || !peerNode || !link || !sheet || !list || !platform?.get || !platform.set)
+        throw new Error("Expected a genuine retained browser stylesheet");
+
+      const readMedia = platform.get;
+      const reflectBefore = link.media;
+      const sameSheet = () =>
+        link.sheet === sheet && sheet.ownerNode === link && sheet.media === list;
+      const sample = (): RetainedStyleSample => ({
+        sameLink: findLink() === link,
+        sameSheet: sameSheet(),
+        sameNode:
+          firstTarget.querySelector(".css-red-node") === first &&
+          first.textContent === "retained state",
+        reflected: link.media,
+        liveMedia: Reflect.apply(readMedia, list, []) as string,
+        color: getComputedStyle(first).color,
+      });
+
+      hold = await peerRuntime.preloadEntry(ids.redEntry, document.head);
+
+      peer.suspend();
+
+      revision = await runtime.prepareRevision(nextRevisionPlan, document.head);
+
+      // Compare both sides of the publication with the original live CSSOM objects.
+      const before = sample();
+      const previous = Object.getOwnPropertyDescriptor(list, "mediaText");
+      const ownRead = new Error("own get");
+      const ownWrite = new Error("own set");
+      const lateWrite = new Error("prototype set");
+      const probes: string[] = [];
+      let proving: Error | undefined;
+      let intercepted = 0;
+      const trap = (sentinel: Error) =>
+        function (this: MediaList) {
+          if (proving !== sentinel || this !== list) intercepted++;
+
+          throw sentinel;
+        };
+      const prove = (sentinel: Error, act: () => unknown) => {
+        proving = sentinel;
+
+        try {
+          act();
+        } catch (cause) {
+          if (cause !== sentinel) throw cause;
+
+          probes.push(sentinel.message);
+
+          return;
+        } finally {
+          proving = undefined;
+        }
+
+        throw new Error("The shadowed media accessor was not reached");
+      };
+
+      Object.defineProperty(list, "mediaText", {
+        configurable: true,
+        get: trap(ownRead),
+        set: trap(ownWrite),
+      });
+
+      try {
+        prove(ownRead, () => list.mediaText);
+        prove(ownWrite, () => Reflect.set(list, "mediaText", "not all"));
+        Object.defineProperty(MediaList.prototype, "mediaText", {
+          ...platform,
+          set: trap(lateWrite),
+        });
+
+        try {
+          prove(lateWrite, () => Reflect.set(MediaList.prototype, "mediaText", "not all", list));
+          revision.publish();
+        } finally {
+          Object.defineProperty(MediaList.prototype, "mediaText", platform);
+        }
+      } finally {
+        if (previous) Object.defineProperty(list, "mediaText", previous);
+        else Reflect.deleteProperty(list, "mediaText");
+      }
+
+      const published = sample();
+
+      if (before.reflected !== reflectBefore || published.reflected !== reflectBefore)
+        throw new Error("Publishing changed the retained link attribute");
+
+      const oldLinkDetached = !original.isConnected;
+
+      peer.resume();
+      await peerApp.settled();
+      harness.dispose(name);
+
+      const peerOnly = {
+        sameSheet: sameSheet(),
+        liveMedia: Reflect.apply(readMedia, list, []) as string,
+        color: getComputedStyle(peerNode).color,
+      };
+
+      peerApp.dispose();
+      hold.release();
+
+      const { effects, faults, unhandled } = harness.snapshot();
+
+      return {
+        before,
+        published,
+        peerOnly,
+        probes,
+        intercepted,
+        oldLinkDetached,
+        firstDetached: !first.isConnected,
+        peerDetached: !peerNode.isConnected,
+        remainingLinks: document.head.querySelectorAll("link[data-hesperia-style-id]").length,
+        effects,
+        faults,
+        unhandled,
+      };
+    } finally {
+      revision?.release();
+      hold?.release();
+      peerApp?.dispose();
+      harness.dispose(name);
+    }
+  },
   mountDirect(target, name) {
     nextName = name;
 

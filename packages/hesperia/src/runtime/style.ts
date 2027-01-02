@@ -137,16 +137,38 @@ interface NormalizedPlan {
   readonly owners: Map<StyleOwnerId, readonly StyleId[]>;
   readonly entries: Map<StyleEntryId, readonly StyleId[]>;
   readonly compositions: Map<StyleCompositionId, StyleComposition>;
+  readonly vectors: ReadonlySet<readonly StyleId[]>;
+  readonly physicalKeys: WeakMap<readonly StyleId[], string>;
 }
 
 type GroupStatus = "loading" | "ready" | "failed" | "cancelled";
+
+interface StyleLinkState {
+  readonly index: number;
+  enabled: boolean;
+}
+
+interface StyleRefChange {
+  readonly before: number;
+  readonly after: number;
+}
+
+type StyleRefPlan = Map<PhysicalStyleGroup, Map<StyleId, StyleRefChange>>;
+
+interface PreparedMediaWrite {
+  readonly state: StyleLinkState;
+  readonly enabled: boolean;
+  readonly validate: () => void;
+  readonly write: () => void;
+  readonly restore: () => void;
+}
 
 interface PhysicalStyleGroup {
   readonly head: HTMLHeadElement;
   readonly key: string;
   readonly styles: readonly StyleAsset[];
   readonly links: readonly HTMLLinkElement[];
-  readonly enabled: Map<StyleId, boolean>;
+  readonly linkStates: ReadonlyMap<StyleId, StyleLinkState>;
   readonly activeRefs: Map<StyleId, number>;
   readonly selectedRoots: Map<Owner, RuntimeState>;
   readonly leases: Set<LeaseRecord>;
@@ -223,6 +245,117 @@ const physicalGroups = new WeakMap<HTMLHeadElement, Map<string, PhysicalStyleGro
 const physicalHeads = new WeakMap<Document, Set<HTMLHeadElement>>();
 const entryMountBindings = new WeakMap<Function, EntryMountBinding>();
 const selectedRootRuntimes = new WeakMap<Owner, RuntimeState>();
+
+const applyMediaAccessor = Reflect.apply;
+const mediaAccessorSource = Function.prototype.toString;
+const mediaPrototypeOf = Object.getPrototypeOf;
+const linkPrototype = globalThis.HTMLLinkElement?.prototype;
+
+function platformMediaAccessor(
+  prototype: object | undefined,
+  key: PropertyKey,
+  kind: "get" | "set",
+) {
+  const accessor = prototype && Object.getOwnPropertyDescriptor(prototype, key)?.[kind];
+
+  if (!accessor) return;
+
+  const source = applyMediaAccessor(mediaAccessorSource, accessor, []) as string;
+
+  if (/^function\s*[^{]*\{\s*\[native code\]\s*\}$/.test(source)) return accessor;
+}
+
+function platformMediaGetter<T extends object, K extends keyof T>(
+  prototype: T | undefined,
+  key: K,
+) {
+  const get = platformMediaAccessor(prototype, key, "get");
+
+  return get ? (target: T): T[K] => applyMediaAccessor(get, target, []) : undefined;
+}
+
+const sheetForLink = platformMediaGetter(linkPrototype, "sheet");
+const mediaForLink = platformMediaGetter(linkPrototype, "media");
+const parentForMediaNode = platformMediaGetter(globalThis.Node?.prototype, "parentNode");
+const documentForMediaNode = platformMediaGetter(globalThis.Node?.prototype, "ownerDocument");
+const headForDocument = platformMediaGetter(globalThis.Document?.prototype, "head");
+const nodeForSheet = platformMediaGetter(globalThis.StyleSheet?.prototype, "ownerNode");
+const mediaForSheet = platformMediaGetter(globalThis.StyleSheet?.prototype, "media");
+const textForMediaList = platformMediaGetter(globalThis.MediaList?.prototype, "mediaText");
+const setMediaListText = platformMediaAccessor(globalThis.MediaList?.prototype, "mediaText", "set");
+const setLinkMedia = platformMediaAccessor(linkPrototype, "media", "set");
+
+interface StyleMediaTarget {
+  readonly sheet: StyleSheet | null;
+  read(): string;
+  write(value: string): void;
+  validate(): void;
+}
+
+function stylesheetMediaTarget(link: HTMLLinkElement, head: HTMLHeadElement): StyleMediaTarget {
+  if (
+    mediaPrototypeOf(link) === linkPrototype &&
+    sheetForLink &&
+    mediaForLink &&
+    parentForMediaNode &&
+    documentForMediaNode &&
+    headForDocument &&
+    nodeForSheet &&
+    mediaForSheet &&
+    textForMediaList &&
+    setMediaListText &&
+    setLinkMedia
+  ) {
+    const sheet = sheetForLink(link);
+    const list = sheet && mediaForSheet(sheet);
+    const document = documentForMediaNode(head);
+
+    const validate = () => {
+      if (
+        !document ||
+        headForDocument(document) !== head ||
+        parentForMediaNode(link) !== head ||
+        sheetForLink(link) !== sheet ||
+        (sheet && (nodeForSheet(sheet) !== link || mediaForSheet(sheet) !== list))
+      )
+        throw new RenderFault("stylesheet-readiness", "The prepared stylesheet changed ownership");
+    };
+
+    validate();
+
+    // Keep the live sheet. Reassigning link.media can be a no-op or replace that sheet.
+    if (list)
+      return {
+        sheet,
+        validate,
+        read: () => textForMediaList(list),
+        write: (value) => applyMediaAccessor(setMediaListText, list, [value]),
+      };
+
+    return {
+      sheet,
+      validate,
+      read: () => mediaForLink(link),
+      write: (value) => applyMediaAccessor(setLinkMedia, link, [value]),
+    };
+  }
+
+  const sheet = link.sheet;
+  const list = sheet?.media;
+
+  return {
+    sheet,
+    validate() {
+      if (link.parentNode !== head || link.sheet !== sheet || sheet?.media !== list)
+        throw new RenderFault("stylesheet-readiness", "The prepared stylesheet changed ownership");
+    },
+    read: () => (list ? list.mediaText : link.media),
+    write(value) {
+      if (list) list.mediaText = value;
+      else link.media = value;
+    },
+  };
+}
 
 function isCurrentHead(head: HTMLHeadElement): boolean {
   return head.ownerDocument.head === head;
@@ -351,7 +484,11 @@ function normalizePlan(plan: CompiledStylePlan): NormalizedPlan {
     );
   }
 
-  return { assets, owners, entries, compositions };
+  const vectors = new Set(entries.values());
+
+  for (const composition of compositions.values()) vectors.add(composition.styles);
+
+  return { assets, owners, entries, compositions, vectors, physicalKeys: new WeakMap() };
 }
 
 function physicalKey(styles: readonly StyleAsset[]): string {
@@ -442,7 +579,7 @@ function createPhysicalGroup(
     key,
     styles: Object.freeze([...styles]),
     links: Object.freeze(links),
-    enabled: new Map(styles.map(({ id }) => [id, false])),
+    linkStates: new Map(styles.map(({ id }, index) => [id, { index, enabled: false }])),
     activeRefs: new Map(),
     selectedRoots: new Map(),
     leases: new Set(),
@@ -555,6 +692,11 @@ function groupFor(
 
   retireDisconnectedHeads(head.ownerDocument, head);
 
+  const key = plan.vectors.has(ids) ? plan.physicalKeys.get(ids) : undefined;
+  const existing = key === undefined ? undefined : physicalGroups.get(head)?.get(key);
+
+  if (existing && existing.status !== "failed" && existing.status !== "cancelled") return existing;
+
   const styles = ids.map((id) => {
     const asset = plan.assets.get(id);
 
@@ -563,7 +705,22 @@ function groupFor(
     return asset;
   });
 
-  return createPhysicalGroup(head, styles);
+  const group = createPhysicalGroup(head, styles);
+
+  // Only normalized vectors without mutable authored link options can reuse a key.
+  if (
+    plan.vectors.has(ids) &&
+    styles.every(
+      (asset) =>
+        asset.link === undefined &&
+        typeof asset.id === "string" &&
+        typeof asset.href === "string" &&
+        typeof asset.revision === "string",
+    )
+  )
+    plan.physicalKeys.set(ids, group.key);
+
+  return group;
 }
 
 function retainGroup(
@@ -599,33 +756,28 @@ function releaseRecord(record: LeaseRecord): void {
 }
 
 function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: boolean): void {
-  const index = group.styles.findIndex((asset) => asset.id === style);
+  const state = group.linkStates.get(style);
 
-  if (index < 0) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
+  if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
-  if (group.enabled.get(style) === enabled) return;
+  if (state.enabled === enabled) return;
 
-  const link = group.links[index]!;
-  const sheet = link.sheet;
-  const asset = group.styles[index]!;
+  const link = group.links[state.index]!;
+  const asset = group.styles[state.index]!;
+  const target = stylesheetMediaTarget(link, group.head);
 
-  if (
-    (!sheet && !asset.link?.disabled) ||
-    link.parentNode !== group.head ||
-    group.status !== "ready"
-  ) {
+  if ((!target.sheet && !asset.link?.disabled) || group.status !== "ready")
     throw new RenderFault(
       "stylesheet-readiness",
       `Stylesheet ${style} is not ready in its target head`,
     );
-  }
 
   const media = enabled ? (asset.link?.media ?? "all") : "not all";
 
-  if (sheet) sheet.media.mediaText = media;
-  else link.media = media;
-
-  group.enabled.set(style, enabled);
+  target.validate();
+  target.write(media);
+  target.validate();
+  state.enabled = enabled;
 }
 
 function changeActiveRefs(
@@ -637,7 +789,7 @@ function changeActiveRefs(
   for (const [style, amount] of refs) {
     if (amount === 0) continue;
 
-    if (!group.enabled.has(style))
+    if (!group.linkStates.has(style))
       throw new RenderFault(
         "style-vector",
         `Active owner requires style ${style} outside its vector`,
@@ -657,6 +809,173 @@ function changeActiveRefs(
   }
 }
 
+function sameRefs(
+  left: ReadonlyMap<StyleId, number>,
+  right: ReadonlyMap<StyleId, number>,
+): boolean {
+  if (left.size !== right.size) return false;
+
+  for (const [style, count] of left) {
+    if (right.get(style) !== count) return false;
+  }
+
+  return true;
+}
+
+function planStyleRefs(
+  plan: StyleRefPlan,
+  group: PhysicalStyleGroup,
+  refs: ReadonlyMap<StyleId, number>,
+  delta: 1 | -1,
+): void {
+  if (!refs.size) return;
+
+  const changes = plan.get(group) ?? new Map<StyleId, StyleRefChange>();
+
+  for (const [style, amount] of refs) {
+    if (!Number.isSafeInteger(amount) || amount < 0 || !group.linkStates.has(style))
+      throw new RenderFault(
+        "style-vector",
+        `Active owner requires style ${style} outside its vector`,
+      );
+
+    const change = changes.get(style);
+    const before = change?.before ?? group.activeRefs.get(style) ?? 0;
+    const after = (change?.after ?? before) + delta * amount;
+
+    if (!Number.isSafeInteger(before) || before < 0 || !Number.isSafeInteger(after) || after < 0)
+      throw new RenderFault("style-refcount", `Style ${style} reference count became invalid`);
+
+    changes.set(style, { before, after });
+  }
+
+  plan.set(group, changes);
+}
+
+function prepareMediaWrite(
+  group: PhysicalStyleGroup,
+  style: StyleId,
+  state: StyleLinkState,
+  enabled: boolean,
+): PreparedMediaWrite {
+  const link = group.links[state.index]!;
+  const asset = group.styles[state.index]!;
+  const target = stylesheetMediaTarget(link, group.head);
+
+  if (!target.sheet && !asset.link?.disabled)
+    throw new RenderFault(
+      "stylesheet-readiness",
+      `Stylesheet ${style} is not ready in its target head`,
+    );
+
+  const media = enabled ? (asset.link?.media ?? "all") : "not all";
+
+  if (typeof media !== "string")
+    throw new RenderFault("style-media", "Authored stylesheet media must be a DOMString");
+
+  target.validate();
+
+  const previous = target.read();
+
+  return {
+    state,
+    enabled,
+    validate: target.validate,
+    write: () => target.write(media),
+    restore() {
+      if (target.read() !== previous) target.write(previous);
+    },
+  };
+}
+
+function publishStyleRefs(plan: StyleRefPlan, recheck: () => void, physicalOrder = false): void {
+  const writes: PreparedMediaWrite[] = [];
+
+  for (const [group, changes] of plan) {
+    if (group.status !== "ready" || !isCurrentHead(group.head))
+      throw new RenderFault("stylesheet-readiness", "A stylesheet group left its target head");
+
+    const order = physicalOrder ? group.styles.map(({ id }) => id) : changes.keys();
+
+    for (const id of order) {
+      const change = changes.get(id);
+
+      if (!change || change.before > 0 === change.after > 0) continue;
+
+      writes.push(prepareMediaWrite(group, id, group.linkStates.get(id)!, change.after > 0));
+    }
+  }
+
+  const assertCurrent = () => {
+    recheck();
+
+    for (const [group, changes] of plan) {
+      for (const [id, { before }] of changes) {
+        if (
+          (group.activeRefs.get(id) ?? 0) !== before ||
+          group.linkStates.get(id)?.enabled !== before > 0
+        )
+          throw new RenderFault("style-selection-stale", "The shared stylesheet counts changed");
+      }
+    }
+  };
+
+  // Preparing may call authored media getters. Recheck before writing the first link.
+  for (const write of writes) write.validate();
+
+  assertCurrent();
+
+  let attempted = 0;
+
+  try {
+    for (const write of writes) {
+      write.validate();
+
+      if (write.state.enabled === write.enabled)
+        throw new RenderFault("style-selection-stale", "The pending stylesheet transition changed");
+
+      attempted++;
+      write.write();
+    }
+
+    if (attempted > 0) {
+      for (const write of writes) write.validate();
+
+      assertCurrent();
+    }
+  } catch (cause) {
+    const failures: unknown[] = [cause];
+
+    while (attempted > 0) {
+      const write = writes[--attempted]!;
+
+      // A completed nested operation can own this crossing now.
+      if (write.state.enabled === write.enabled) continue;
+
+      try {
+        write.validate();
+        write.restore();
+      } catch (failure) {
+        failures.push(failure);
+      }
+    }
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Stylesheet media write and restoration failed");
+
+    throw cause;
+  }
+
+  for (const write of writes) write.state.enabled = write.enabled;
+
+  for (const [group, changes] of plan) {
+    for (const [id, { after }] of changes) {
+      if (after) group.activeRefs.set(id, after);
+      else group.activeRefs.delete(id);
+    }
+  }
+}
+
 function refsForOwner(styles: readonly StyleId[]): Map<StyleId, number> {
   return new Map(styles.map((id) => [id, 1]));
 }
@@ -666,15 +985,13 @@ function refsForRoot(
   root: Owner,
   group: PhysicalStyleGroup,
 ): Map<StyleId, number> {
-  const available = new Set(group.styles.map(({ id }) => id));
-
   const refs = new Map<StyleId, number>();
 
   for (const binding of state.owners.values()) {
     if (!binding.active || !includesOwner(binding.owner, root)) continue;
 
     for (const id of binding.styles) {
-      if (!available.has(id)) {
+      if (!group.linkStates.has(id)) {
         throw new RenderFault(
           "style-vector",
           `Active Owner ${binding.ownerId} requires ${id}, absent from its prepared vector`,
@@ -774,16 +1091,7 @@ function retireDisconnectedHeads(document: Document, currentHead: HTMLHeadElemen
   if (!heads.size) physicalHeads.delete(document);
 }
 
-function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner: Owner): void {
-  rootOwner.assertActive();
-
-  if (rootOwner.parent) {
-    throw new RenderFault(
-      "style-root",
-      "A stylesheet group must be selected by a mounted root Owner",
-    );
-  }
-
+function assertGroupReady(group: PhysicalStyleGroup): void {
   if (group.status !== "ready" || !isCurrentHead(group.head)) {
     throw new RenderFault(
       "stylesheet-readiness",
@@ -804,6 +1112,21 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
       );
     }
   }
+}
+
+function activateGroup(record: LeaseRecord, rootOwner: Owner): void {
+  const { state, group } = record;
+
+  rootOwner.assertActive();
+
+  if (rootOwner.parent) {
+    throw new RenderFault(
+      "style-root",
+      "A stylesheet group must be selected by a mounted root Owner",
+    );
+  }
+
+  assertGroupReady(group);
 
   const selectedRuntime = selectedRootRuntimes.get(rootOwner);
 
@@ -814,26 +1137,45 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
     );
   }
 
-  const refs = refsForRoot(state, rootOwner, group);
-
+  const readRefs = () =>
+    rootOwner.state === "building" &&
+    rootOwner.children.length === 0 &&
+    !state.owners.get(rootOwner)?.active
+      ? new Map<StyleId, number>()
+      : refsForRoot(state, rootOwner, group);
+  const refs = readRefs();
   const current = state.selections.get(rootOwner);
+  const previousRefs = current ? new Map(current.refs) : undefined;
+  const plan: StyleRefPlan = new Map();
+
+  if (current?.group === group && previousRefs) planStyleRefs(plan, group, previousRefs, -1);
+
+  planStyleRefs(plan, group, refs, 1);
+
+  if (current && current.group !== group && previousRefs)
+    planStyleRefs(plan, current.group, previousRefs, -1);
+
+  if (plan.size) {
+    publishStyleRefs(plan, () => {
+      rootOwner.assertActive();
+      assertGroupReady(group);
+
+      if (
+        record.released ||
+        record.group !== group ||
+        state.selections.get(rootOwner) !== current ||
+        (selectedRootRuntimes.get(rootOwner) ?? state) !== state ||
+        (current && previousRefs && !sameRefs(current.refs, previousRefs)) ||
+        !sameRefs(refs, readRefs())
+      )
+        throw new RenderFault("style-selection-stale", "The stylesheet selection changed");
+    });
+  }
 
   if (current?.group === group) {
-    for (const [id, count] of current.refs) {
-      const next = refs.get(id) ?? 0;
-
-      if (count > next) changeActiveRefs(group, new Map([[id, count - next]]), -1);
-    }
-
-    for (const [id, count] of refs) {
-      const previous = current.refs.get(id) ?? 0;
-
-      if (count > previous) changeActiveRefs(group, new Map([[id, count - previous]]), 1);
-    }
-
     current.refs.clear();
 
-    for (const [id, count] of refs) current.refs.set(id, count);
+    for (const [style, count] of refs) current.refs.set(style, count);
 
     return;
   }
@@ -847,16 +1189,10 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
   const next: RootSelection = { root: rootOwner, refs, group };
 
   group.selectedRoots.set(rootOwner, state);
-
-  changeActiveRefs(group, refs, 1);
-
   state.selections.set(rootOwner, next);
-
   selectedRootRuntimes.set(rootOwner, state);
 
-  if (current) {
-    changeActiveRefs(current.group, current.refs, -1);
-
+  if (current && current.group !== group) {
     current.group.selectedRoots.delete(rootOwner);
 
     maybeCollectGroup(current.group);
@@ -869,7 +1205,7 @@ function createLease(record: LeaseRecord): PreparedStyleGroupLease {
       if (record.released)
         throw new RenderFault("style-lease", "A released stylesheet lease cannot activate");
 
-      activateGroup(record.state, record.group, rootOwner);
+      activateGroup(record, rootOwner);
     },
 
     release() {
@@ -955,6 +1291,20 @@ function assertSameTopology(current: NormalizedPlan, next: NormalizedPlan): void
   }
 }
 
+function retainedGroups(state: RuntimeState, head: HTMLHeadElement): Set<PhysicalStyleGroup> {
+  const groups = new Set<PhysicalStyleGroup>();
+
+  for (const lease of state.leases) {
+    if (lease.role !== "revision" && lease.group.head === head) groups.add(lease.group);
+  }
+
+  for (const selection of state.selections.values()) {
+    if (selection.group.head === head) groups.add(selection.group);
+  }
+
+  return groups;
+}
+
 function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
   const release = (): void => {
     if (!attempt.active) return;
@@ -968,161 +1318,152 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
     for (const lease of attempt.stagedLeases) releaseRecord(lease);
   };
 
+  const assertCurrent = (): void => {
+    const { state, head } = attempt;
+
+    if (!attempt.active || attempt.published)
+      throw new RenderFault("style-revision-stale", "The stylesheet revision is no longer current");
+
+    if (attempt.id !== state.revisionAttemptId || attempt.baseVersion !== state.version)
+      throw new RenderFault(
+        "style-revision-stale",
+        "A newer stylesheet revision superseded this one",
+      );
+
+    if (attempt.signal?.aborted)
+      throw (
+        attempt.signal.reason ?? new RenderFault("cancelled", "Stylesheet revision was aborted")
+      );
+
+    if (!isCurrentHead(head))
+      throw new RenderFault("style-revision-head", "The stylesheet revision target head changed");
+  };
+
   return {
     publish() {
-      if (!attempt.active)
-        throw new RenderFault(
-          "style-revision-stale",
-          "The stylesheet revision is no longer current",
-        );
+      const retired = new Set<PhysicalStyleGroup>();
 
-      if (
-        attempt.id !== attempt.state.revisionAttemptId ||
-        attempt.baseVersion !== attempt.state.version
-      ) {
-        release();
+      try {
+        assertCurrent();
 
-        throw new RenderFault(
-          "style-revision-stale",
-          "A newer stylesheet revision superseded this one",
-        );
-      }
+        const { state, head } = attempt;
+        const replacements = new Map<PhysicalStyleGroup, PhysicalStyleGroup>();
 
-      if (attempt.signal?.aborted) {
-        release();
-
-        throw (
-          attempt.signal.reason ?? new RenderFault("cancelled", "Stylesheet revision was aborted")
-        );
-      }
-
-      if (!isCurrentHead(attempt.head)) {
-        release();
-
-        throw new RenderFault("style-revision-head", "The stylesheet revision target head changed");
-      }
-
-      for (const group of attempt.staged.values()) {
-        if (group.status !== "ready" || group.head !== attempt.head) {
-          release();
-
-          throw new RenderFault(
-            "stylesheet-readiness",
-            "A staged stylesheet group is no longer ready",
-          );
+        for (const group of attempt.staged.values()) {
+          if (group.status !== "ready" || group.head !== head)
+            throw new RenderFault(
+              "stylesheet-readiness",
+              "A staged stylesheet group is no longer ready",
+            );
         }
-      }
 
-      const state = attempt.state;
+        // Leases and selections can change while the staged links load.
+        for (const group of retainedGroups(state, head)) {
+          const replacement = attempt.staged.get(JSON.stringify(group.styles.map(({ id }) => id)));
 
-      const coveredVectors = new Set(attempt.staged.keys());
-      const currentVectors = new Set<string>();
+          if (!replacement)
+            throw new RenderFault(
+              "style-revision-stale",
+              "A stylesheet vector was retained after this revision was staged; prepare it again before publishing",
+            );
 
-      const vectorKey = (group: PhysicalStyleGroup): string =>
-        JSON.stringify(group.styles.map(({ id }) => id));
-
-      for (const lease of state.leases) {
-        if (lease.role !== "revision" && lease.group.head === attempt.head)
-          currentVectors.add(vectorKey(lease.group));
-      }
-
-      for (const selection of state.selections.values()) {
-        if (selection.group.head === attempt.head) currentVectors.add(vectorKey(selection.group));
-      }
-
-      for (const vector of currentVectors) {
-        if (!coveredVectors.has(vector)) {
-          release();
-
-          throw new RenderFault(
-            "style-revision-stale",
-            "A stylesheet vector was retained after this revision was staged; prepare it again before publishing",
-          );
+          replacements.set(group, replacement);
         }
-      }
 
-      const nextFor = (group: PhysicalStyleGroup) => attempt.staged.get(vectorKey(group));
+        const selected = () =>
+          [...state.selections.values()].filter(({ group }) => group.head === head);
+        const retained = () =>
+          [...state.leases].filter(({ group, role }) => group.head === head && role !== "revision");
+        const selections = selected().map((old) => ({
+          old,
+          refs: new Map(old.refs),
+          next: replacements.get(old.group)!,
+        }));
+        const leases = retained().map((lease) => ({
+          lease,
+          old: lease.group,
+          next: replacements.get(lease.group)!,
+        }));
+        const plan: StyleRefPlan = new Map();
 
-      const shiftedSelections: { old: RootSelection; next: RootSelection }[] = [];
+        for (const { old, refs, next } of selections) {
+          if (old.group === next) continue;
 
-      const touched = new Set<PhysicalStyleGroup>();
+          retired.add(old.group);
+          planStyleRefs(plan, next, refs, 1);
+        }
 
-      for (const selection of state.selections.values()) {
-        if (selection.group.head !== attempt.head) continue;
+        for (const { old, refs, next } of selections) {
+          if (old.group !== next) planStyleRefs(plan, old.group, refs, -1);
+        }
 
-        const replacement = nextFor(selection.group);
+        const recheck = (): void => {
+          assertCurrent();
 
-        if (!replacement || replacement === selection.group) continue;
+          const currentSelections = selected();
+          const currentLeases = retained();
 
-        replacement.selectedRoots.set(selection.root, state);
-
-        changeActiveRefs(replacement, selection.refs, 1, true);
-
-        const next: RootSelection = {
-          root: selection.root,
-          refs: new Map(selection.refs),
-          group: replacement,
+          if (
+            currentSelections.length !== selections.length ||
+            currentLeases.length !== leases.length ||
+            selections.some(
+              ({ old, refs }, index) =>
+                currentSelections[index] !== old ||
+                old.group.selectedRoots.get(old.root) !== state ||
+                !sameRefs(old.refs, refs),
+            ) ||
+            leases.some(
+              ({ lease, old }, index) =>
+                currentLeases[index] !== lease ||
+                lease.released ||
+                lease.group !== old ||
+                !old.leases.has(lease),
+            )
+          )
+            throw new RenderFault(
+              "style-revision-stale",
+              "Stylesheet ownership changed during publication",
+            );
         };
 
-        shiftedSelections.push({ old: selection, next });
+        publishStyleRefs(plan, recheck, true);
 
-        state.selections.set(selection.root, next);
+        for (const { old, refs, next } of selections) {
+          if (old.group === next) continue;
 
-        touched.add(replacement);
-      }
-
-      const shiftedLeases: { lease: LeaseRecord; old: PhysicalStyleGroup }[] = [];
-
-      for (const lease of state.leases) {
-        if (lease.role === "revision" || lease.group.head !== attempt.head) continue;
-
-        const replacement = nextFor(lease.group);
-
-        if (!replacement || replacement === lease.group) continue;
-
-        replacement.retained++;
-        lease.group.retained--;
-
-        shiftedLeases.push({ lease, old: lease.group });
-
-        lease.group.leases.delete(lease);
-
-        replacement.leases.add(lease);
-
-        lease.group = replacement;
-
-        touched.add(replacement);
-      }
-
-      for (const { old } of shiftedSelections) {
-        changeActiveRefs(old.group, old.refs, -1, true);
-
-        old.group.selectedRoots.delete(old.root);
-
-        touched.add(old.group);
-      }
-
-      for (const { old } of shiftedLeases) touched.add(old);
-
-      state.plan = attempt.next;
-
-      state.version++;
-
-      attempt.published = true;
-
-      for (const group of touched) {
-        for (const { id } of group.styles) {
-          const enabled = (group.activeRefs.get(id) ?? 0) > 0;
-
-          if (group.enabled.get(id) !== enabled) setLinkEnabled(group, id, enabled);
+          next.selectedRoots.set(old.root, state);
+          old.group.selectedRoots.delete(old.root);
+          state.selections.set(old.root, { root: old.root, refs, group: next });
         }
+
+        for (const { lease, old, next } of leases) {
+          if (old === next) continue;
+
+          next.retained++;
+          old.retained--;
+          old.leases.delete(lease);
+          next.leases.add(lease);
+          lease.group = next;
+
+          retired.add(old);
+        }
+
+        state.plan = attempt.next;
+        state.version++;
+        attempt.published = true;
+      } catch (cause) {
+        try {
+          release();
+        } catch (failure) {
+          throw new AggregateError([cause, failure], "Stylesheet revision and cleanup failed");
+        }
+
+        throw cause;
       }
 
       release();
 
-      for (const { old } of shiftedSelections) maybeCollectGroup(old.group);
-
-      for (const { old } of shiftedLeases) maybeCollectGroup(old);
+      for (const group of retired) maybeCollectGroup(group);
     },
 
     release,
@@ -1233,7 +1574,7 @@ class StyleRuntime implements InternalStyleRuntime {
         if (record.released)
           throw new RenderFault("style-lease", "A released stylesheet lease cannot activate");
 
-        activateGroup(this.state, record.group, rootOwner);
+        activateGroup(record, rootOwner);
       },
       release: () => releaseRecord(record),
     };
@@ -1425,22 +1766,10 @@ class StyleRuntime implements InternalStyleRuntime {
 
     const vectors = new Map<string, readonly StyleId[]>();
 
-    for (const lease of state.leases) {
-      if (lease.role !== "revision" && lease.group.head === head) {
-        vectors.set(
-          JSON.stringify(lease.group.styles.map(({ id: styleId }) => styleId)),
-          lease.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
-    }
+    for (const group of retainedGroups(state, head)) {
+      const ids = group.styles.map(({ id: styleId }) => styleId);
 
-    for (const selection of state.selections.values()) {
-      if (selection.group.head === head) {
-        vectors.set(
-          JSON.stringify(selection.group.styles.map(({ id: styleId }) => styleId)),
-          selection.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
+      vectors.set(JSON.stringify(ids), ids);
     }
 
     try {
