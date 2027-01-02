@@ -257,6 +257,8 @@ class WindowNavigationReservation implements NavigationReservation {
   private readonly nativeNavigation: Navigation | undefined;
   private readonly fallbackTarget: EventTarget;
   private readonly fallbackRecords = new Map<string, FallbackEntryRecord>();
+  private firstFallbackIndex = Infinity;
+  private lastFallbackIndex = -Infinity;
   private nextFallbackEntryId = 0;
   private fallbackCurrentKey: string | undefined;
   private router: NavigationRouter | undefined;
@@ -1545,9 +1547,15 @@ class WindowNavigationReservation implements NavigationReservation {
 
     if (!current) return false;
 
-    return [...this.fallbackRecords.values()].some((entry) =>
-      delta < 0 ? entry.index < current.index : entry.index > current.index,
-    );
+    return delta < 0
+      ? this.firstFallbackIndex < current.index
+      : this.lastFallbackIndex > current.index;
+  }
+
+  private includeFallbackIndex(index: number): void {
+    if (index < this.firstFallbackIndex) this.firstFallbackIndex = index;
+
+    if (index > this.lastFallbackIndex) this.lastFallbackIndex = index;
   }
 
   private earlyFallbackError(message: string): RequiredNavigationResult {
@@ -1797,7 +1805,12 @@ class WindowNavigationReservation implements NavigationReservation {
 
     const disposed: FallbackEntryRecord[] = [];
 
-    if (options.prune && previousCurrent && entry.index > previousCurrent.index) {
+    if (
+      options.prune &&
+      previousCurrent &&
+      entry.index > previousCurrent.index &&
+      entry.index <= this.lastFallbackIndex
+    ) {
       for (const [key, candidate] of this.fallbackRecords) {
         if (key !== entry.key && candidate.index >= entry.index) {
           this.fallbackRecords.delete(key);
@@ -1806,6 +1819,11 @@ class WindowNavigationReservation implements NavigationReservation {
         }
       }
     }
+
+    const rebuildBounds =
+      options.preserve !== undefined ||
+      disposed.length > 0 ||
+      (existing !== undefined && existing.index !== entry.index);
 
     if (replaced && previousCurrent) disposed.push(previousCurrent);
 
@@ -1819,6 +1837,15 @@ class WindowNavigationReservation implements NavigationReservation {
     if (Object.prototype.hasOwnProperty.call(options, "apiState")) record.state = options.apiState;
 
     this.fallbackRecords.set(record.key, record);
+
+    if (rebuildBounds) {
+      this.firstFallbackIndex = Infinity;
+      this.lastFallbackIndex = -Infinity;
+
+      for (const candidate of this.fallbackRecords.values()) {
+        this.includeFallbackIndex(candidate.index);
+      }
+    } else this.includeFallbackIndex(record.index);
 
     if (options.current) this.fallbackCurrentKey = record.key;
 
