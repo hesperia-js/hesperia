@@ -380,6 +380,64 @@ test.each([
   });
 });
 
+test("fixed configuration imports retain later opaque imports and isolate other files", async () => {
+  await withRepo(async (repo) => {
+    const config = "tests/tooling/fixtures/applications/example/hesperia.config.ts";
+    const loader = "tests/routing/config-loader.test.ts";
+    const unrelated = "tests/data/other.test.ts";
+    const unowned = "unmapped/loader.ts";
+    const fixed = [
+      'import { resolve } from "node:path";',
+      'import { pathToFileURL } from "node:url";',
+      'const root = ".";',
+      "export const load = () => import(pathToFileURL(config).href);",
+      "export const loadAgain = () => import(pathToFileURL(config).href);",
+      'const config = resolve(root, "hesperia.config.ts");',
+    ].join("\n");
+    const mixed = [fixed, "export const loadOther = (name: string) => import(name);"].join("\n");
+
+    await put(repo, config, "export default { value: 1 };");
+    await put(repo, loader, fixed);
+    await put(repo, unrelated, "export const value = 1;");
+    const base = commit(repo);
+
+    await put(repo, config, "export default { value: 2 };");
+    const fixedHead = commit(repo);
+    const positive = selectVerification({ repoPath: repo, base, head: fixedHead });
+
+    expect(positive.full).toBe(false);
+    expect(positive.fallbackReasons).toStrictEqual([]);
+    expect(positive.roots).toContain("routing");
+    expect(positive.reasons).toContain("dependent " + config + " -> " + loader);
+
+    await put(repo, loader, mixed);
+    const mixedBase = commit(repo);
+
+    await put(repo, unrelated, "export const value = 2;");
+    const mixedHead = commit(repo);
+    const opaque = selectVerification({ repoPath: repo, base: mixedBase, head: mixedHead });
+
+    expect(opaque.full).toBe(false);
+    expect(opaque.fallbackReasons).toStrictEqual([]);
+    expect(opaque.roots).toContain("data");
+    expect(opaque.roots).toContain("routing");
+    expect(opaque.reasons).toContain(
+      "opaque consumer " + loader + " can read changed tracked inputs",
+    );
+
+    await put(repo, unowned, "export const load = (name: string) => import(name);");
+    const unownedBase = commit(repo);
+
+    await put(repo, unrelated, "export const value = 3;");
+    const fallback = selectVerification({ repoPath: repo, base: unownedBase, head: commit(repo) });
+
+    expect(fallback.full).toBe(true);
+    expect(fallback.fallbackReasons).toContain(
+      "opaque consumer has no verified test owner: " + unowned,
+    );
+  });
+});
+
 test("unowned opaque consumers fail closed rather than dropping possible dependencies", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";

@@ -913,12 +913,24 @@ function collectModuleSpecifiers(
   const specifiers = new Set<string>();
   const unresolvedExpressions = new Set<string>();
   const dynamicTargets = new Set<string>();
-  const configurationTargets = fixedConfigurationTargets(
-    parsed.program as unknown as AstNode,
-    paths,
-  );
-  const moduleLoading = aliasedModuleLoading(parsed.program as unknown as AstNode);
+  const program = parsed.program as unknown as AstNode;
+  let configurationTargets: ReturnType<typeof fixedConfigurationTargets> | undefined;
+  const moduleLoading = aliasedModuleLoading(program);
   let opaque = false;
+
+  const addLiteral = (literal: unknown): boolean => {
+    if (typeof literal === "object" && literal !== null) {
+      const record = literal as Record<string, unknown>;
+
+      if (record.type === "Literal" && typeof record.value === "string") {
+        specifiers.add(record.value);
+
+        return true;
+      }
+    }
+
+    return false;
+  };
 
   const visit = (value: unknown): void => {
     if (Array.isArray(value)) {
@@ -959,20 +971,6 @@ function collectModuleSpecifiers(
         opaque = true;
     }
 
-    const addLiteral = (literal: unknown): boolean => {
-      if (typeof literal === "object" && literal !== null) {
-        const record = literal as Record<string, unknown>;
-
-        if (record.type === "Literal" && typeof record.value === "string") {
-          specifiers.add(record.value);
-
-          return true;
-        }
-      }
-
-      return false;
-    };
-
     if (
       nodeType === "ImportDeclaration" ||
       nodeType === "ExportNamedDeclaration" ||
@@ -981,6 +979,7 @@ function collectModuleSpecifiers(
       addLiteral(node.source);
     } else if (nodeType === "ImportExpression") {
       if (!addLiteral(node.source)) {
+        configurationTargets ??= fixedConfigurationTargets(program, paths);
         const targets = configurationTargets(node);
 
         if (targets) for (const target of targets) dynamicTargets.add(target);
@@ -1012,7 +1011,7 @@ function collectModuleSpecifiers(
     for (const child of Object.values(node)) visit(child);
   };
 
-  visit(parsed.program);
+  visit(program);
 
   const issue =
     unresolvedExpressions.size > 0
