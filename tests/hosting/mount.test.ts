@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { canonicalizeMountURL } from "../../packages/hosting/src/internal/mount.ts";
+import {
+  classifyBrowserStaticPath,
+  snapshotBrowserStaticRouting,
+} from "../../packages/hosting/src/static-routing.ts";
 
 describe("canonicalizeMountURL", () => {
   test("normalizes the root and one trailing slash", () => {
@@ -66,4 +70,61 @@ describe("canonicalizeMountURL", () => {
       expect(() => canonicalizeMountURL(path)).toThrow(TypeError);
     }
   });
+});
+
+test("mounted parameterized pages preserve branch, precedence and decoded segment boundaries", () => {
+  const accounts = { kind: "static", value: "accounts" };
+  const notes = { kind: "static", value: "notes" };
+  const page = { kind: "param", value: "id" };
+  const policy = {
+    version: 1,
+    kind: "browser-static-routing",
+    mountURL: "/app",
+    pages: [
+      { id: "root", pattern: "/", segments: [] },
+      { id: "accounts", pattern: "/accounts", segments: [accounts] },
+      { id: "note", pattern: "/accounts/notes/:id", segments: [accounts, notes, page] },
+      {
+        id: "new",
+        pattern: "/accounts/notes/new",
+        segments: [accounts, notes, { kind: "static", value: "new" }],
+      },
+      {
+        id: "file",
+        pattern: "/accounts/files/*",
+        segments: [accounts, { kind: "static", value: "files" }, { kind: "rest", value: "path" }],
+      },
+    ],
+    publicFiles: ["/accounts/notes/icon.png"],
+    outcomes: { page: 200, missingPage: 404, missingManaged: 404 },
+  };
+  const captured = snapshotBrowserStaticRouting(policy);
+  const resolve = (path: string, routing = captured) =>
+    classifyBrowserStaticPath(routing, new URL(`https://example.test/app${path}`));
+  const hit = (routeId: string) => ({ kind: "page", routeId, status: 200 }) as const;
+  const missing = { kind: "missing-page", status: 404 } as const;
+
+  expect(resolve("/")).toStrictEqual(hit("root"));
+  expect(resolve("/accounts/")).toStrictEqual(hit("accounts"));
+  expect(resolve("/accounts/notes/new?draft=1")).toStrictEqual(hit("new"));
+  expect(resolve("/accounts/notes/42")).toStrictEqual(hit("note"));
+  expect(resolve("/accounts/%6Eotes/a%2Fb")).toStrictEqual(hit("note"));
+  expect(resolve("/accounts/files/a/b/")).toStrictEqual(hit("file"));
+  expect(resolve("/accounts/notes/icon.png")).toStrictEqual({
+    kind: "public",
+    urlPath: "/accounts/notes/icon.png",
+  });
+  expect(resolve("/other/notes/42")).toStrictEqual(missing);
+  expect(resolve("/accounts/unknown/42")).toStrictEqual(missing);
+  expect(resolve("/accounts/notes/%")).toStrictEqual(missing);
+
+  const fallback = snapshotBrowserStaticRouting({
+    ...policy,
+    pages: [
+      ...policy.pages,
+      { id: "account", pattern: "/accounts/:id", segments: [accounts, page] },
+    ],
+  });
+
+  expect(resolve("/accounts/unknown", fallback)).toStrictEqual(hit("account"));
 });

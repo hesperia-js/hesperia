@@ -1,6 +1,6 @@
 import {
   compareRoutes,
-  matchRoute,
+  matchRoute as matchManifest,
   type RouteManifest,
   type RouteNode,
   type RouteSegment,
@@ -61,7 +61,33 @@ export type BrowserStaticPath =
   | { readonly kind: "page"; readonly routeId: string; readonly status: 200 }
   | { readonly kind: "missing-page"; readonly status: 404 };
 
-const manifests = new WeakMap<BrowserStaticRoutingV1, RouteManifest>();
+interface CapturedManifest extends RouteManifest {
+  readonly literalPages: ReadonlyMap<string, string> | undefined;
+}
+
+const manifests = new WeakMap<BrowserStaticRoutingV1, CapturedManifest>();
+
+function indexLiteralPages(
+  pages: readonly BrowserStaticPageV1[],
+): ReadonlyMap<string, string> | undefined {
+  // A longer optional route can outrank a literal. Encoded slashes also need segment matching.
+  if (
+    pages.some((page) =>
+      page.segments.some((segment) => segment.kind !== "static" || segment.value.includes("/")),
+    )
+  )
+    return undefined;
+
+  const ids = new Map<string, string>();
+
+  for (const page of pages) {
+    const path = "/" + page.segments.map((segment) => segment.value).join("/");
+
+    if (!ids.has(path)) ids.set(path, page.id);
+  }
+
+  return ids;
+}
 
 /**
  * Snapshot the closed routing data without invoking accessor values.
@@ -162,6 +188,9 @@ export function snapshotBrowserStaticRouting(value: unknown): BrowserStaticRouti
     outcomes: Object.freeze({ page: 200, missingPage: 404, missingManaged: 404 }),
   });
   const nodes = Object.freeze(pages.map(({ node }) => node));
+
+  indexPageBranches(nodes);
+
   const root: RouteNode = Object.freeze({
     id: "",
     pattern: "/",
@@ -170,7 +199,10 @@ export function snapshotBrowserStaticRouting(value: unknown): BrowserStaticRouti
     children: nodes,
   });
 
-  manifests.set(policy, Object.freeze({ root, routes: nodes }));
+  manifests.set(
+    policy,
+    Object.freeze({ root, routes: nodes, literalPages: indexLiteralPages(policy.pages) }),
+  );
 
   return policy;
 }
@@ -280,16 +312,83 @@ export function classifyBrowserStaticPath(
   if (relative === "/_hesperia" || relative.startsWith("/_hesperia/"))
     return { kind: "managed", pathname: relative };
 
-  if (captured.publicFiles.includes(relative)) return { kind: "public", urlPath: relative };
+  if (hasPublicFile(captured.publicFiles, relative)) return { kind: "public", urlPath: relative };
 
   const pageURL = new URL(url.href);
 
   pageURL.pathname = relative;
-  const match = matchRoute(manifests.get(captured)!, pageURL);
+  const manifest = manifests.get(captured)!;
+  const path = pageURL.pathname;
+  const routeId =
+    manifest.literalPages &&
+    path.startsWith("/") &&
+    !path.includes("%") &&
+    (path === "/" || !path.endsWith("/"))
+      ? manifest.literalPages.get(path)
+      : matchRoute(manifest, pageURL)?.leaf.id;
 
-  return match
-    ? { kind: "page", routeId: match.leaf.id, status: captured.outcomes.page }
+  return routeId !== undefined
+    ? { kind: "page", routeId, status: captured.outcomes.page }
     : { kind: "missing-page", status: captured.outcomes.missingPage };
+}
+
+interface PageBranches {
+  readonly depth: number;
+  readonly routes: ReadonlyMap<string, readonly RouteNode[]>;
+}
+
+const branches = new WeakMap<readonly RouteNode[], PageBranches>();
+
+function indexPageBranches(nodes: readonly RouteNode[]): void {
+  const prefix: string[] = [];
+  let depth = Infinity;
+  let firstParameter = Infinity;
+
+  for (const node of nodes) {
+    for (const [index, segment] of node.segments.entries()) {
+      if (segment.kind !== "static") {
+        firstParameter = Math.min(firstParameter, index);
+        break;
+      }
+
+      if (prefix[index] === undefined) prefix[index] = segment.value;
+      else if (prefix[index] !== segment.value) depth = Math.min(depth, index);
+    }
+  }
+
+  // Parameters could consume a different number of segments before the branch.
+  if (firstParameter === Infinity || depth >= firstParameter) return;
+
+  const routes = new Map<string, RouteNode[]>();
+
+  for (const node of nodes) {
+    const segment = node.segments[depth];
+
+    if (!segment) continue;
+
+    const group = routes.get(segment.value);
+
+    if (group) group.push(node);
+    else routes.set(segment.value, [node]);
+  }
+
+  branches.set(nodes, { depth, routes });
+}
+
+function matchRoute(manifest: RouteManifest, url: URL) {
+  const branch = branches.get(manifest.routes);
+
+  if (!branch || !url.pathname.startsWith("/")) return matchManifest(manifest, url);
+
+  const value = url.pathname.split("/", branch.depth + 2)[branch.depth + 1];
+
+  if (!value || value.includes("%")) return matchManifest(manifest, url);
+
+  const routes = branch.routes.get(value);
+
+  if (!routes) return null;
+
+  return matchManifest({ root: { ...manifest.root, children: routes }, routes }, url);
 }
 
 function ownFields(
@@ -345,6 +444,23 @@ function requiredString(value: unknown, label: string, allowEmpty = false): stri
     throw new TypeError(`${label} must be ${allowEmpty ? "a string" : "a nonempty string"}`);
 
   return value;
+}
+
+function hasPublicFile(paths: readonly string[], pathname: string): boolean {
+  let start = 0;
+  let end = paths.length;
+
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    const order = compareStrings(paths[middle]!, pathname);
+
+    if (order === 0) return true;
+
+    if (order < 0) start = middle + 1;
+    else end = middle;
+  }
+
+  return false;
 }
 
 function compareStrings(left: string, right: string): number {
