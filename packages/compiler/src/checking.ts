@@ -3568,6 +3568,7 @@ export async function captureBrowserModuleBindings(
     await finalizeCheckingSessionTypingInputCapture(input.session);
 
     const context = createBindingSessionContext("browser", input.session, issues, true);
+    context.reuseQueryCheckingResult = true;
 
     if (!context.ready || !context.session || !context.project || !context.origin)
       return unprovedBrowserModuleBindings(issues);
@@ -7943,6 +7944,7 @@ interface BindingSessionContext {
   halted: boolean;
   ready: boolean;
   browserBindingEvidenceScope: boolean;
+  reuseQueryCheckingResult?: boolean;
   pairedBindingEvidenceScope: boolean;
   pairedProgram?: Project["program"];
   pairedOptions?: ReturnType<typeof actualPairedOptions>;
@@ -13538,6 +13540,10 @@ function bindingSessionsIntact(
         return false;
       }
 
+      const resultGetter =
+        context.reuseQueryCheckingResult && context.liveTyping
+          ? Object.getOwnPropertyDescriptor(context.session, "result")?.get
+          : undefined;
       const currentResult = context.session.result;
       const currentOrigin = checkedSourceOrigin(context.session, currentResult);
 
@@ -13564,7 +13570,10 @@ function bindingSessionsIntact(
 
       if (context.liveTyping) {
         const previousLive = context.liveTyping;
-        const currentLive = readLiveTypingInputCapture(context.session);
+        const currentLive = readLiveTypingInputCapture(
+          context.session,
+          resultGetter ? { getter: resultGetter, result: currentResult } : undefined,
+        );
 
         if (!currentLive) {
           context.liveTyping = undefined;

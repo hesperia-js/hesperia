@@ -2314,10 +2314,15 @@ export interface LiveTypingInputCapture {
 /**
  * @internal Read the live compiler-owned typing environment without sealing or completing it.
  * @param session Exact active checking session registered with typing-input capture.
+ * @param checkpoint Result and getter read by the enclosing synchronous binding owner check.
  * @returns Its unchanged environment and current host snapshot, or undefined when ownership changed.
  */
 export function readLiveTypingInputCapture(
   session: CheckingSession,
+  checkpoint?: {
+    readonly getter: () => ProjectCheckingResult;
+    readonly result: ProjectCheckingResult;
+  },
 ): LiveTypingInputCapture | undefined {
   try {
     const state = sessionTypingState.get(session);
@@ -2334,7 +2339,23 @@ export function readLiveTypingInputCapture(
     )
       return undefined;
 
-    const result = session.result;
+    // Project settings reads can re-enter before this checkpoint consumes the result.
+    if (
+      checkpoint &&
+      (sessionTypingState.get(session) !== state ||
+        state.isDisposed() ||
+        session.project !== state.project ||
+        Object.getOwnPropertyDescriptor(session, "result")?.get !== state.resultGetter)
+    )
+      return undefined;
+
+    // A callback may append an input while reading the live Project settings.
+    const result =
+      checkpoint &&
+      checkpoint.getter === state.resultGetter &&
+      state.checkingInputs.ownsCaptured(checkpoint.result.checkingInputs)
+        ? checkpoint.result
+        : session.result;
     const origin = checkedSourceOrigin(session, result);
 
     if (
