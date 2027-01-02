@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import {
-  ClientRetirement,
-  PendingClientRetirements,
-} from "../../editors/vscode/src/client-retirement.ts";
+import { ClientRetirement, WorkspaceClients } from "../../editors/vscode/src/client-retirement.ts";
 
 function deferred() {
   let resolve!: () => void;
@@ -14,6 +11,10 @@ function deferred() {
   });
 
   return { promise, resolve, reject };
+}
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 class ServerChild extends EventEmitter {
@@ -31,48 +32,57 @@ class ServerChild extends EventEmitter {
   }
 }
 
-test("client disposal waits for every live child generation after protocol shutdown", async () => {
-  const client = new ClientRetirement();
-  const previous = new ServerChild(1);
-  const current = new ServerChild(2);
+for (const newerFirst of [false, true]) {
+  test(
+    newerFirst
+      ? "client retirement waits for an older generation after the newest child exits"
+      : "client disposal waits for every live child generation after protocol shutdown",
+    async () => {
+      const client = new ClientRetirement();
+      const previous = new ServerChild(1);
+      const current = new ServerChild(2);
 
-  client.track(previous);
-  client.track(current);
-  client.track(current);
-  expect(current.listenerCount("exit")).toBe(1);
+      client.track(previous);
+      client.track(current);
+      client.track(current);
+      expect(current.listenerCount("exit")).toBe(1);
 
-  const stopping = deferred();
-  let disposed = 0;
-  let retired = false;
-  const retirement = client.retire(async () => {
-    disposed++;
+      const stopping = deferred();
+      let disposed = 0;
+      let retired = false;
+      const retirement = client.retire(async () => {
+        disposed++;
 
-    stopping.resolve();
-  });
+        stopping.resolve();
+      });
 
-  void retirement.then(() => {
-    retired = true;
-  });
+      void retirement.then(() => {
+        retired = true;
+      });
 
-  expect(
-    client.retire(async () => {
-      throw new Error("disposal was repeated");
-    }),
-  ).toBe(retirement);
+      expect(
+        client.retire(async () => {
+          throw new Error("disposal was repeated");
+        }),
+      ).toBe(retirement);
 
-  await stopping.promise;
+      await stopping.promise;
 
-  previous.exit();
-  await Promise.resolve();
+      const [first, second] = newerFirst ? [current, previous] : [previous, current];
 
-  expect(retired).toBe(false);
+      first.exit();
+      await nextTurn();
 
-  current.exit();
-  await retirement;
+      expect(retired).toBe(false);
 
-  expect(disposed).toBe(1);
-  expect(retired).toBe(true);
-});
+      second.exit();
+      await retirement;
+
+      expect(disposed).toBe(1);
+      expect(retired).toBe(true);
+    },
+  );
+}
 
 test("retirement waits for an admitted start and refuses a subsequent restart", async () => {
   const client = new ClientRetirement();
@@ -209,7 +219,7 @@ test("an unsettled startup reaches a bounded refusal and still attempts disposal
 });
 
 test("deactivation joins a removed client while starting cleanup of other clients", async () => {
-  const pending = new PendingClientRetirements();
+  const clients = new WorkspaceClients();
   const removed = deferred();
   const active = deferred();
   const failure = new Error("removed client failed to stop");
@@ -217,42 +227,212 @@ test("deactivation joins a removed client while starting cleanup of other client
   let removedCalls = 0;
   let activeCalls = 0;
 
-  pending.remove(
-    {
+  expect(
+    await clients.start("removed", {
+      start: async () => {},
       retire() {
         removedCalls++;
 
         return removed.promise;
       },
-    },
-    (error) => reported.push(error),
-  );
-
-  let finished = false;
-  const stopping = pending.finish([
-    {
+    }),
+  ).toBe(true);
+  expect(
+    await clients.start("active", {
+      start: async () => {},
       retire() {
         activeCalls++;
 
         return active.promise;
       },
-    },
-  ]);
+    }),
+  ).toBe(true);
+
+  clients.remove("removed", (error) => reported.push(error));
+
+  let finished = false;
+  const stopping = clients.finish();
   const result = stopping.catch((error: unknown) => {
     finished = true;
 
     return error;
   });
 
+  await nextTurn();
+
   expect(removedCalls).toBe(1);
   expect(activeCalls).toBe(1);
 
   removed.reject(failure);
-  await Promise.resolve();
+  await nextTurn();
 
   expect(reported).toStrictEqual([failure]);
   expect(finished).toBe(false);
 
   active.resolve();
+
   expect(await result).toBe(failure);
+});
+
+test("a failed dynamic attachment remains owned while its replacement deactivates", async () => {
+  const clients = new WorkspaceClients();
+  const startup = deferred();
+  const disposing = deferred();
+  const replacementDisposed = deferred();
+  const owner = new ClientRetirement();
+  const child = new ServerChild(1);
+  const startupError = new Error("dynamic initialization failed");
+  const disposalError = new Error("dynamic cleanup failed");
+  const reports: unknown[] = [];
+  let healthyStops = 0;
+
+  expect(
+    await clients.start("healthy", {
+      start: async () => {},
+      async retire() {
+        healthyStops++;
+      },
+    }),
+  ).toBe(true);
+
+  const attaching = clients
+    .start("folder", {
+      start: () => owner.start(() => startup.promise),
+      retire: () =>
+        owner.retire(async () => {
+          disposing.resolve();
+
+          throw disposalError;
+        }),
+    })
+    .catch((error: unknown) => {
+      reports.push(error);
+
+      return error;
+    });
+
+  expect(clients.has("folder")).toBe(true);
+
+  owner.track(child);
+  startup.reject(startupError);
+  await disposing.promise;
+
+  expect(clients.has("folder")).toBe(false);
+
+  expect(
+    await clients.start("folder", {
+      start: async () => {},
+      async retire() {
+        replacementDisposed.resolve();
+      },
+    }),
+  ).toBe(true);
+
+  let finished = false;
+  const deactivating = clients
+    .finish()
+    .finally(() => {
+      finished = true;
+    })
+    .catch((error: unknown) => error);
+
+  await replacementDisposed.promise;
+  await nextTurn();
+
+  expect(healthyStops).toBe(1);
+  expect(finished).toBe(false);
+  expect(reports).toStrictEqual([]);
+
+  child.exit();
+
+  const failure = await attaching;
+
+  if (!(failure instanceof AggregateError)) throw new Error("Expected both attachment errors");
+
+  expect(failure.errors).toHaveLength(2);
+  expect(failure.errors[0]).toBe(startupError);
+  expect(failure.errors[1]).toBe(disposalError);
+  expect(await deactivating).toBe(failure);
+  expect(reports).toStrictEqual([failure]);
+});
+
+test("an attachment failing during removal preserves the same error and its replacement", async () => {
+  const clients = new WorkspaceClients();
+  const startup = deferred();
+  const owner = new ClientRetirement();
+  const failure = new Error("shared startup and disposal failure");
+  const removalReports: unknown[] = [];
+  const attachReports: unknown[] = [];
+  let replacementStops = 0;
+
+  const attaching = clients
+    .start("folder", {
+      start: () => owner.start(() => startup.promise),
+      retire: () =>
+        owner.retire(async () => {
+          throw failure;
+        }),
+    })
+    .catch((error: unknown) => {
+      attachReports.push(error);
+
+      return error;
+    });
+
+  clients.remove("folder", (error) => removalReports.push(error));
+
+  expect(
+    await clients.start("folder", {
+      start: async () => {},
+      async retire() {
+        replacementStops++;
+      },
+    }),
+  ).toBe(true);
+
+  startup.reject(failure);
+
+  expect(await attaching).toBe(failure);
+  expect(clients.has("folder")).toBe(true);
+  expect(attachReports).toStrictEqual([failure]);
+  expect(removalReports).toStrictEqual([]);
+
+  await clients.finish();
+
+  expect(replacementStops).toBe(1);
+});
+
+test("unsettled disposal fails within the bound and continues to observe late cleanup", async () => {
+  const client = new ClientRetirement(5);
+  const child = new ServerChild(1);
+  const disposal = deferred();
+  const lateFailure = new Error("late disposal failure");
+  const lateErrors: unknown[] = [];
+
+  client.track(child);
+
+  const result = await client
+    .retire(
+      () => disposal.promise,
+      (error) => lateErrors.push(error),
+    )
+    .catch((error: unknown) => error);
+
+  if (!(result instanceof AggregateError)) throw new Error("Expected both retirement deadlines");
+
+  expect(result.errors).toHaveLength(2);
+  expect(result.errors[0]).toBeInstanceOf(Error);
+  expect(result.errors[0].message).toBe(
+    "Language client disposal did not settle before retirement",
+  );
+  expect(result.errors[1]).toBeInstanceOf(Error);
+  expect(result.errors[1].message).toBe("The language server process did not exit after disposal");
+  expect(child.listenerCount("exit")).toBe(1);
+
+  disposal.reject(lateFailure);
+  child.exit();
+  await nextTurn();
+
+  expect(child.listenerCount("exit")).toBe(0);
+  expect(lateErrors).toStrictEqual([lateFailure]);
 });

@@ -5,16 +5,14 @@ type ServerChild = {
   once(event: "exit", listener: () => void): unknown;
 };
 
-type RetiringClient = { retire(): Promise<void> };
-
-async function waitWithin(work: PromiseLike<unknown>, timeout: number, message: string) {
+async function waitWithin(work: PromiseLike<unknown>, timeout: number, failure: Error) {
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeout);
+        timer = setTimeout(() => reject(failure), timeout);
       }),
     ]);
   } finally {
@@ -79,11 +77,19 @@ export class ClientRetirement {
     return failure;
   }
 
-  retire(dispose: () => Promise<void>): Promise<void> {
-    return (this.#retirement ??= Promise.resolve().then(() => this.#retire(dispose)));
+  retire(
+    dispose: () => Promise<void>,
+    reportLateFailure?: (error: unknown) => void,
+  ): Promise<void> {
+    return (this.#retirement ??= Promise.resolve().then(() => {
+      return this.#retire(dispose, reportLateFailure);
+    }));
   }
 
-  async #retire(dispose: () => Promise<void>): Promise<void> {
+  async #retire(
+    dispose: () => Promise<void>,
+    reportLateFailure: ((error: unknown) => void) | undefined,
+  ): Promise<void> {
     const failures: unknown[] = [];
 
     if (this.#starts.size) {
@@ -91,7 +97,7 @@ export class ClientRetirement {
         await waitWithin(
           Promise.allSettled(this.#starts),
           this.timeout,
-          "Language client startup did not settle before retirement",
+          new Error("Language client startup did not settle before retirement"),
         );
       } catch (error) {
         failures.push(error);
@@ -100,9 +106,19 @@ export class ClientRetirement {
 
     this.#disposing = true;
 
+    const disposalTimeout = new Error("Language client disposal did not settle before retirement");
+    let disposalTimedOut = false;
+
     try {
-      await dispose();
+      const disposal = dispose().catch((error: unknown) => {
+        if (disposalTimedOut) reportLateFailure?.(error);
+
+        throw error;
+      });
+
+      await waitWithin(disposal, this.timeout, disposalTimeout);
     } catch (error) {
+      disposalTimedOut = error === disposalTimeout;
       failures.push(error);
     }
 
@@ -111,7 +127,7 @@ export class ClientRetirement {
         await waitWithin(
           Promise.all(this.#children.values()),
           this.timeout,
-          "The language server process did not exit after disposal",
+          new Error("The language server process did not exit after disposal"),
         );
       } catch (error) {
         failures.push(error);
@@ -124,33 +140,125 @@ export class ClientRetirement {
   }
 }
 
-/** Keep removed clients reachable until their retirement has been accounted for. */
-export class PendingClientRetirements {
+type WorkspaceClient = {
+  start(): Promise<void>;
+  retire(): Promise<void>;
+};
+
+type StartupFailure = { error: unknown };
+
+type WorkspaceClientEntry<Client extends WorkspaceClient> = {
+  client: Client;
+  startupFailure?: StartupFailure;
+  includedStartupFailure?: StartupFailure;
+  retirement?: Promise<void>;
+};
+
+/** Keep both attached and retiring clients owned until their work settles. */
+export class WorkspaceClients<Client extends WorkspaceClient = WorkspaceClient> {
+  #active = new Map<string, WorkspaceClientEntry<Client>>();
   #pending = new Set<Promise<void>>();
+  #deactivation: Promise<void> | undefined;
 
-  remove(client: RetiringClient, report: (error: unknown) => void): void {
-    const retirement = client.retire();
-
-    this.#pending.add(retirement);
-
-    void retirement.then(
-      () => this.#pending.delete(retirement),
-      (error: unknown) => {
-        this.#pending.delete(retirement);
-        report(error);
-      },
-    );
+  has(key: string): boolean {
+    return this.#active.has(key);
   }
 
-  async finish(active: Iterable<RetiringClient>): Promise<void> {
+  canStart(key: string): boolean {
+    return !this.#deactivation && !this.has(key);
+  }
+
+  async start(key: string, client: Client): Promise<boolean> {
+    if (!this.canStart(key)) return false;
+
+    const entry: WorkspaceClientEntry<Client> = { client };
+
+    this.#active.set(key, entry);
+
+    try {
+      await client.start();
+    } catch (error) {
+      const startup = { error };
+
+      entry.startupFailure = startup;
+
+      try {
+        await this.#retire(key, entry);
+      } catch (retirementError) {
+        if (entry.includedStartupFailure === startup || Object.is(retirementError, error)) {
+          throw retirementError;
+        }
+
+        throw new AggregateError([error, retirementError], "Failed to start and retire Hesperia");
+      }
+
+      throw error;
+    }
+
+    return this.#active.get(key) === entry;
+  }
+
+  remove(key: string, report: (error: unknown, client: Client) => void): void {
+    const entry = this.#active.get(key);
+
+    if (!entry) return;
+
+    void this.#retire(key, entry).catch((error: unknown) => {
+      // The awaiting attachment reports its startup failure once.
+      if (!entry.includedStartupFailure) report(error, entry.client);
+    });
+  }
+
+  finish(): Promise<void> {
+    return (this.#deactivation ??= this.#finish());
+  }
+
+  async #finish(): Promise<void> {
     const results = await Promise.allSettled([
       ...this.#pending,
-      ...Array.from(active, (client) => client.retire()),
+      ...Array.from(this.#active, ([key, entry]) => this.#retire(key, entry)),
     ]);
 
     throwFailures(
       results.flatMap((result) => (result.status === "rejected" ? [result.reason] : [])),
       "Hesperia language clients failed to retire",
     );
+  }
+
+  #retire(key: string, entry: WorkspaceClientEntry<Client>): Promise<void> {
+    if (entry.retirement) return entry.retirement;
+
+    const retirement = Promise.resolve().then(async () => {
+      const failures: unknown[] = [];
+
+      try {
+        await entry.client.retire();
+      } catch (error) {
+        failures.push(error);
+      }
+
+      const startup = entry.startupFailure;
+
+      if (startup) {
+        entry.includedStartupFailure = startup;
+
+        if (!failures.some((error) => Object.is(error, startup.error))) {
+          failures.unshift(startup.error);
+        }
+      }
+
+      throwFailures(failures, "Failed to start and retire Hesperia");
+    });
+
+    entry.retirement = retirement;
+    this.#pending.add(retirement);
+
+    if (this.#active.get(key) === entry) this.#active.delete(key);
+
+    const forget = () => this.#pending.delete(retirement);
+
+    void retirement.then(forget, forget);
+
+    return retirement;
   }
 }

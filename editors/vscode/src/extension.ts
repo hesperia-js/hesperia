@@ -6,7 +6,7 @@ import {
   type LanguageClientOptions,
   type ServerOptions,
 } from "vscode-languageclient/node";
-import { ClientRetirement, PendingClientRetirements } from "./client-retirement.ts";
+import { ClientRetirement, WorkspaceClients } from "./client-retirement.ts";
 
 class WorkspaceLanguageClient extends LanguageClient {
   #retirement = new ClientRetirement();
@@ -48,13 +48,14 @@ class WorkspaceLanguageClient extends LanguageClient {
   }
 
   retire(): Promise<void> {
-    return this.#retirement.retire(() => super.dispose());
+    return this.#retirement.retire(
+      () => super.dispose(),
+      (error) => this.error("Late Hesperia language client disposal failed", error, false),
+    );
   }
 }
 
-const clients = new Map<string, WorkspaceLanguageClient>();
-const pendingRetirements = new PendingClientRetirements();
-let deactivating: Promise<void> | undefined;
+const clients = new WorkspaceClients<WorkspaceLanguageClient>();
 
 /** Start one project-owned Hesperia language server per trusted workspace folder. */
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -63,7 +64,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   async function attach(folder: vscode.WorkspaceFolder): Promise<void> {
     const key = folder.uri.toString();
 
-    if (deactivating || clients.has(key) || folder.uri.scheme !== "file") return;
+    if (!clients.canStart(key) || folder.uri.scheme !== "file") return;
 
     let server: string;
 
@@ -159,23 +160,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       clientOptions,
     );
 
-    clients.set(key, client);
-
-    try {
-      await client.start();
-    } catch (error) {
-      if (clients.get(key) === client) clients.delete(key);
-
-      try {
-        await client.retire();
-      } catch (retirementError) {
-        if (retirementError === error) throw error;
-
-        throw new AggregateError([error, retirementError], "Failed to start and retire Hesperia");
-      }
-
-      throw error;
-    }
+    if (!(await clients.start(key, client))) return;
 
     for (const document of vscode.workspace.textDocuments) await recognize(document);
   }
@@ -210,19 +195,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.workspace.onDidChangeWorkspaceFolders((event) => {
       for (const folder of event.removed) {
-        const key = folder.uri.toString();
-        const client = clients.get(key);
-
-        if (client) {
-          pendingRetirements.remove(client, (error) => {
-            client.error("Failed to retire the removed Hesperia language server", error, false);
-          });
-
-          clients.delete(key);
-        }
+        clients.remove(folder.uri.toString(), (error, client) => {
+          client.error("Failed to retire the removed Hesperia language server", error, false);
+        });
       }
 
-      for (const folder of event.added) void attach(folder);
+      for (const folder of event.added) {
+        void attach(folder).catch((error: unknown) => {
+          console.error("Failed to attach the Hesperia language server", error);
+        });
+      }
     }),
   );
 
@@ -244,9 +226,5 @@ function isAuthoredPath(folder: vscode.WorkspaceFolder, filename: string): boole
 
 /** Stop all language servers when the extension host unloads this extension. */
 export function deactivate(): Promise<void> {
-  deactivating ??= pendingRetirements.finish(clients.values());
-
-  clients.clear();
-
-  return deactivating;
+  return clients.finish();
 }
