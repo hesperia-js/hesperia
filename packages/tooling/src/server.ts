@@ -1945,7 +1945,8 @@ export async function devProject(
     string,
     Set<
       Promise<
-        { readonly kind: "fulfilled" } | { readonly kind: "rejected"; readonly cause: unknown }
+        | { readonly kind: "fulfilled" | "cancelled" }
+        | { readonly kind: "rejected"; readonly cause: unknown }
       >
     >
   >();
@@ -2109,10 +2110,21 @@ export async function devProject(
     input: DevelopmentBrowserPreparedInput,
     operationSignal?: AbortSignal,
   ): Promise<DevelopmentBrowserPreparedOutput> => {
+    const ownerCancellation = {};
+    const throwIfOwnerCancelled = (): void => {
+      if (
+        operationSignal?.aborted &&
+        input.signal?.aborted &&
+        Object.is(input.signal.reason, operationSignal.reason)
+      )
+        throw ownerCancellation;
+    };
     const task = (async (): Promise<DevelopmentBrowserPreparedOutput> => {
       const worker = await import("./project-worker-client.ts");
       const signal = input.signal ?? operationSignal;
+
       const assertCurrent = (): void => {
+        throwIfOwnerCancelled();
         signal?.throwIfAborted();
 
         if (worker.readDevelopmentWorkerBrowserPreparation(input.build) !== input)
@@ -2134,6 +2146,10 @@ export async function devProject(
         requestId: input.requestId,
         sourceProjectPolicy: workerUpdate?.capture.staticProjectPolicy,
         readCurrentPreparation: () => {
+          // Hosting calls again after awaiting asset validation. Keep owner cancellation
+          // distinct from a live preparation whose worker ownership was genuinely lost.
+          throwIfOwnerCancelled();
+
           const current = worker.readDevelopmentWorkerBrowserPreparation(input.build);
 
           return current === workerInput ? current.preparation : undefined;
@@ -2153,12 +2169,19 @@ export async function devProject(
     tasks.add(
       task.then(
         () => Object.freeze({ kind: "fulfilled" as const }),
-        (cause) => Object.freeze({ kind: "rejected" as const, cause }),
+        (cause) =>
+          cause === ownerCancellation
+            ? Object.freeze({ kind: "cancelled" as const })
+            : Object.freeze({ kind: "rejected" as const, cause }),
       ),
     );
     managedBrowserPreparationTasks.set(input.requestId, tasks);
 
-    return task;
+    return task.catch((cause: unknown) => {
+      if (cause === ownerCancellation) operationSignal?.throwIfAborted();
+
+      throw cause;
+    });
   };
 
   const finalizeLocalManagedBrowserRevision = async (
