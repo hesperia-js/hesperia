@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import {
   createPlatformCoverageCapture,
   seedCoverageSources,
@@ -278,6 +278,86 @@ function portableUnitLayoutHash(coverage: CoverageFile): string {
     }),
   );
 }
+
+test("the platform upload keeps the proofs needed for combined coverage without duplicating raw hits", async () => {
+  const workflow = Bun.YAML.parse(
+    await Bun.file(new URL("../../.github/workflows/verify.yml", import.meta.url)).text(),
+  ) as {
+    jobs: Record<
+      string,
+      {
+        steps: {
+          name?: string;
+          if?: string;
+          uses?: string;
+          with?: {
+            name: string;
+            path: string;
+            "include-hidden-files": boolean;
+            "if-no-files-found": string;
+          };
+        }[];
+      }
+    >;
+  };
+  const uploads = workflow.jobs["coverage-platform"]!.steps.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@"),
+  );
+  const success = uploads.find((step) => step.if === "success()")!.with!;
+  const failure = uploads.find((step) => step.if === "failure() || cancelled()")!.with!;
+
+  expect(success.name).toBe(failure.name);
+  expect(success["include-hidden-files"]).toBe(true);
+  expect(success["if-no-files-found"]).toBe("error");
+  expect(failure["include-hidden-files"]).toBe(true);
+  expect(failure.path.trim().split("\n")).toEqual([
+    ".hesperia/coverage/final-runs/",
+    ".hesperia/coverage/runs/",
+    ".hesperia/coverage/browser-css-runs/",
+    ".hesperia/ec/",
+  ]);
+  const patterns = success.path
+    .trim()
+    .split("\n")
+    .map((path) => new Bun.Glob(path.endsWith("/") ? path + "**" : path));
+  const retained = (path: string) => patterns.some((pattern) => pattern.match(".hesperia/" + path));
+
+  expect(retained("coverage/final-runs/aggregate/installed-editor/capture/hits.json")).toBe(true);
+
+  for (const dir of ["coverage/runs", "coverage/browser-css-runs", "ec"]) {
+    expect(retained(dir + "/owner/raw-hits.json")).toBe(false);
+  }
+
+  const fixture = await makeFixture({
+    windowsLines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    windowsFunctions: [1, 2, 3, 4, 5],
+    linuxLines: [11, 12, 13, 14, 15, 16, 17, 18],
+    linuxFunctions: [6, 7, 8, 9],
+  });
+
+  for (const root of [fixture.windowsRoot, fixture.linuxRoot]) {
+    const files = readdirSync(root, { recursive: true, withFileTypes: true }).filter((file) =>
+      file.isFile(),
+    );
+
+    expect(files.length).toBeGreaterThanOrEqual(4);
+
+    for (const file of files) {
+      const path = relative(root, join(file.parentPath, file.name)).split(sep).join("/");
+
+      expect(retained(path)).toBe(true);
+    }
+  }
+
+  const result = runCombinedCoverage({
+    windowsRoot: fixture.windowsRoot,
+    linuxRoot: fixture.linuxRoot,
+    output: join(fixture.root, "output-portable"),
+    repoPath: fixture.repoPath,
+  });
+
+  expect(result.accepted).toBe(true);
+});
 
 test("combined coverage unions both platforms once and applies strict line and inclusive function floors", async () => {
   const exactBoundary = await makeFixture({
