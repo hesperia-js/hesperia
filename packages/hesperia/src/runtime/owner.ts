@@ -154,6 +154,7 @@ interface OwnerRetirementOperation {
   readonly dependencies: Set<OwnerRetirementOperation>;
   readonly dependencySlots: Map<OwnerRetirementOperation, CleanupFailureSlot>;
   deferredDescendants?: Set<OwnerRetirementOperation>;
+  observationWaiters?: OwnerRetirementOperation[];
   readonly resolve: () => void;
   readonly reject: (reason: unknown) => void;
   pending: number;
@@ -407,6 +408,21 @@ function storeSynchronousIncompleteFailure(
   }
 }
 
+function resumeRetirementObservers(operation: OwnerRetirementOperation): void {
+  const waiting = operation.observationWaiters;
+
+  // A reentrant observer needs the whole scan, including any deferred siblings.
+  if (!waiting || !operation.teardownFinished || operation.deferredDescendants) return;
+
+  delete operation.observationWaiters;
+
+  for (const observer of waiting) {
+    observeDeferredDescendants(observer);
+    observer.pending--;
+    finishOwnerRetirement(observer);
+  }
+}
+
 function dependOnOwnerRetirement(
   operation: OwnerRetirementOperation,
   dependency: OwnerRetirementOperation,
@@ -469,11 +485,10 @@ function dependOnOwnerRetirement(
 
   delete slot.waitingForObservation;
 
-  for (const observer of waiting) {
-    observeDeferredDescendants(observer);
-    observer.pending--;
-    finishOwnerRetirement(observer);
-  }
+  if (operation.observationWaiters) operation.observationWaiters.push(...waiting);
+  else operation.observationWaiters = waiting;
+
+  resumeRetirementObservers(operation);
 }
 
 function retirementDepth(initiator: Owner): number | undefined {
@@ -614,6 +629,8 @@ function observeDeferredDescendants(operation: OwnerRetirementOperation): void {
   }
 
   operation.deferredDescendants = undefined;
+
+  resumeRetirementObservers(operation);
 }
 
 function makeOwnerRetirementOperation(
@@ -700,10 +717,14 @@ function observeCleanupReturn(
     const dependencySlot = operation.dependencySlots.get(dependency);
 
     if (dependencySlot) {
-      dependencySlot.asynchronous = true;
-      dependencySlot.incomplete = dependency.incomplete;
-      dependencySlot.reportable = dependency.mode !== "sync";
-      operation.incomplete ||= dependency.incomplete;
+      // A failed attachment belongs to this operation, even when the callback returns its target.
+      if (dependencySlot.observed !== undefined) {
+        dependencySlot.asynchronous = true;
+        dependencySlot.incomplete = dependency.incomplete;
+        dependencySlot.reportable = dependency.mode !== "sync";
+        operation.incomplete ||= dependency.incomplete;
+      }
+
       const callbackIndex = operation.failures.indexOf(slot);
       const dependencyIndex = operation.failures.indexOf(dependencySlot);
 
@@ -1088,6 +1109,8 @@ export class Owner {
     this.destroy(reason, operation, closeAdmission);
     observeDeferredDescendants(operation);
     operation.teardownFinished = true;
+
+    if (operation.observationWaiters) resumeRetirementObservers(operation);
 
     if (
       operation.mode === "sync" &&

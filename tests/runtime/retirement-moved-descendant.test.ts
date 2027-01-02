@@ -800,3 +800,543 @@ for (const outcome of ["fulfillment", "first observation failure", "rejection"] 
     }
   });
 }
+
+const siblingRegistrationCases = [
+  ["in creation order", false, false, false],
+  ["in reverse creation order", true, false, false],
+  ["with a rejected sibling cleanup", false, true, false],
+  ["after the first attachment fails", false, false, true],
+] as const;
+
+for (const [name, reverse, rejectSecond, failFirst] of siblingRegistrationCases) {
+  test("reentrant ancestor joins registered siblings " + name, async () => {
+    const window = new Window();
+    const firstGate = Promise.withResolvers<void>();
+    const secondGate = Promise.withResolvers<void>();
+    const observationFailure = new Error("first sibling observation failed");
+    const duplicateObservation = new Error("sibling was observed again");
+    const cleanupFailure = new Error("second sibling cleanup");
+    let middle!: Owner;
+    let first!: Owner;
+    let second!: Owner;
+    let firstDisposal: Promise<void> | undefined;
+    let secondDisposal: Promise<void> | undefined;
+    let middleDisposal: Promise<void> | undefined;
+    let reentered: Promise<void> | undefined;
+    let firstReads = 0;
+    let secondReads = 0;
+
+    const App = defineComponent((parent) => {
+      middle = new Owner(parent.context, parent, "middle");
+
+      const left = new Owner(parent.context, middle, "left");
+      const right = new Owner(parent.context, middle, "right");
+
+      [first, second] = reverse ? [right, left] : [left, right];
+
+      first.onCleanup(() => firstGate.promise);
+      second.onCleanup(() => secondGate.promise);
+
+      return null;
+    });
+
+    const app = mount(window.document.body as unknown as Element, App, {});
+
+    try {
+      await app.settled();
+
+      const firstResult = first.dispose();
+      const secondResult = second.dispose();
+
+      firstDisposal = firstResult;
+      secondDisposal = secondResult;
+
+      expect(middle.children.includes(first)).toBe(false);
+      expect(middle.children.includes(second)).toBe(false);
+
+      Object.defineProperty(firstResult, "constructor", {
+        configurable: true,
+        get() {
+          firstReads++;
+
+          if (firstReads === 1) {
+            reentered = app.dispose();
+
+            if (failFirst) throw observationFailure;
+          } else if (!failFirst || firstReads !== 2) {
+            throw duplicateObservation;
+          }
+
+          return Promise;
+        },
+      });
+      Object.defineProperty(secondResult, "constructor", {
+        configurable: true,
+        get() {
+          secondReads++;
+
+          if (secondReads !== 1) throw duplicateObservation;
+
+          return Promise;
+        },
+      });
+
+      let middleResult: Promise<void>;
+
+      try {
+        middleResult = middle.dispose();
+        middleDisposal = middleResult;
+      } finally {
+        Reflect.deleteProperty(firstResult, "constructor");
+        Reflect.deleteProperty(secondResult, "constructor");
+      }
+
+      const appResult = reentered;
+
+      if (!appResult) throw new Error("Expected reentrant ancestor disposal");
+
+      const outcomes = Promise.allSettled([firstResult, secondResult, middleResult, appResult]);
+
+      expect(firstReads).toBe(failFirst ? 2 : 1);
+      expect(secondReads).toBe(1);
+
+      firstGate.resolve();
+      await firstResult;
+
+      expect(await Promise.race([middleResult, Promise.resolve("pending")])).toBe("pending");
+      expect(await Promise.race([appResult, Promise.resolve("pending")])).toBe("pending");
+
+      if (rejectSecond) secondGate.reject(cleanupFailure);
+      else secondGate.resolve();
+
+      const [firstOutcome, secondOutcome, middleOutcome, appOutcome] = await outcomes;
+
+      expect(firstOutcome.status).toBe("fulfilled");
+
+      if (rejectSecond) {
+        for (const result of [secondOutcome, middleOutcome, appOutcome])
+          expectCleanupRejection(result, [cleanupFailure]);
+      } else if (failFirst) {
+        expect(secondOutcome.status).toBe("fulfilled");
+
+        const fault = cleanupObservationCause(middleOutcome, observationFailure);
+
+        expectCleanupRejection(appOutcome, [fault]);
+      } else {
+        expect([secondOutcome.status, middleOutcome.status, appOutcome.status]).toStrictEqual([
+          "fulfilled",
+          "fulfilled",
+          "fulfilled",
+        ]);
+      }
+    } finally {
+      firstGate.resolve();
+      secondGate.resolve();
+      await Promise.allSettled([app.dispose(), firstDisposal, secondDisposal, middleDisposal]);
+      window.close();
+    }
+  });
+}
+
+function cleanupObservationCause(
+  result: PromiseSettledResult<void | undefined>,
+  cause: Error,
+  otherFailures: readonly Error[] = [],
+): Error {
+  if (result.status !== "rejected") throw new Error("Expected a cleanup observation fault");
+
+  expect(result.reason).toBeInstanceOf(AggregateError);
+
+  const errors = (result.reason as AggregateError).errors;
+  const fault: Error = errors[0];
+
+  expect(fault).toMatchObject({ kind: "cleanup-observation", incomplete: true, cause });
+  expectCleanupRejection(result, [fault, ...otherFailures]);
+
+  return fault;
+}
+
+const syncObservationCases = [
+  ["without ancestor reentry", false, true, false],
+  ["with a successful ancestor retry", true, true, false],
+  ["with a failed ancestor retry", true, true, true],
+  ["with an observed child rejection", true, false, false],
+] as const;
+
+for (const [name, reenter, failFirst, failRetry] of syncObservationCases) {
+  test("synchronous cleanup observation reports the owning failure " + name, async () => {
+    const window = new Window();
+    const gate = Promise.withResolvers<void>();
+    const observeFailure = new Error("middle observation failed");
+    const retryFailure = new Error("ancestor retry failed");
+    const unexpectedRead = new Error("unnecessary observation");
+    const rightFailure = new Error("right cleanup");
+    const earlierCleanupFailure = new Error("earlier callback");
+    const laterCleanupFailure = new Error("later callback");
+    const reports: unknown[] = [];
+    const callbackFailures = failFirst ? [earlierCleanupFailure, laterCleanupFailure] : [];
+    let middle!: Owner;
+    let right!: Owner;
+    let rightDisposal: Promise<void> | undefined;
+    let middleDisposal: Promise<void> | undefined;
+    let reads = 0;
+
+    const App = defineComponent((parent) => {
+      middle = new Owner(parent.context, parent, "middle");
+      right = new Owner(parent.context, middle, "right");
+
+      right.onCleanup(() => gate.promise);
+
+      if (failFirst) {
+        middle.onCleanup(() => {
+          throw laterCleanupFailure;
+        });
+      }
+
+      middle.onCleanup(() => rightDisposal);
+
+      if (failFirst) {
+        middle.onCleanup(() => {
+          throw earlierCleanupFailure;
+        });
+      }
+
+      return null;
+    });
+
+    const app = mount(
+      window.document.body as unknown as Element,
+      App,
+      {},
+      {
+        onError: (error) => reports.push(error),
+      },
+    );
+
+    try {
+      await app.settled();
+
+      right.disposeSync();
+
+      const rightResult = right.dispose();
+
+      rightDisposal = rightResult;
+
+      Object.defineProperty(rightResult, "constructor", {
+        configurable: true,
+        get() {
+          reads++;
+
+          if (reads === 1) {
+            if (reenter) app.disposeSync();
+
+            if (failFirst) throw observeFailure;
+          } else if (reads === 2 && reenter && failFirst) {
+            if (failRetry) throw retryFailure;
+          } else {
+            throw unexpectedRead;
+          }
+
+          return Promise;
+        },
+      });
+
+      try {
+        middle.disposeSync();
+      } finally {
+        Reflect.deleteProperty(rightResult, "constructor");
+      }
+
+      const middleResult = middle.dispose();
+      const appResult = reenter ? app.dispose() : undefined;
+
+      middleDisposal = middleResult;
+
+      const outcomes = Promise.allSettled([rightResult, middleResult, appResult]);
+
+      expect(reads).toBe(reenter && failFirst ? 2 : 1);
+
+      let localFault: Error | undefined;
+
+      if (failFirst) {
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toBeInstanceOf(AggregateError);
+
+        const synchronous = (reports[0] as AggregateError).errors;
+
+        expect(synchronous).toHaveLength(3);
+
+        const [middleOutcome] = await Promise.allSettled([middleResult]);
+
+        localFault = cleanupObservationCause(middleOutcome, observeFailure, callbackFailures);
+
+        expect(synchronous[0]).toBe(localFault);
+        expect(synchronous[1]).toBe(earlierCleanupFailure);
+        expect(synchronous[2]).toBe(laterCleanupFailure);
+      } else {
+        expect(reports).toHaveLength(0);
+      }
+
+      if (appResult && !failRetry)
+        expect(await Promise.race([appResult, Promise.resolve("pending")])).toBe("pending");
+
+      if (failRetry) {
+        expect(await Promise.race([rightResult, Promise.resolve("pending")])).toBe("pending");
+
+        const [appOutcome] = await Promise.allSettled([appResult]);
+
+        if (appOutcome.status !== "rejected") throw new Error("Expected the failed ancestor retry");
+
+        expect(appOutcome.reason).toBeInstanceOf(AggregateError);
+
+        const errors = (appOutcome.reason as AggregateError).errors;
+
+        expect(errors).toHaveLength(4);
+        expect(errors[0]).toBe(localFault);
+        expect(errors[1]).toBe(earlierCleanupFailure);
+        expect(errors[2]).toBe(laterCleanupFailure);
+        expect(errors[3]).toMatchObject({
+          kind: "cleanup-observation",
+          incomplete: true,
+          cause: retryFailure,
+        });
+        expect(reports).toHaveLength(2);
+        expectCleanupRejection({ status: "rejected", reason: reports[1] }, [errors[3]]);
+      }
+
+      if (failFirst) gate.resolve();
+      else gate.reject(rightFailure);
+
+      const [rightOutcome, middleOutcome, appOutcome] = await outcomes;
+
+      if (failFirst) {
+        expect(rightOutcome.status).toBe("fulfilled");
+        expect(reports).toHaveLength(failRetry ? 2 : 1);
+
+        if (appResult && !failRetry && localFault)
+          expectCleanupRejection(appOutcome, [localFault, ...callbackFailures]);
+      } else {
+        for (const result of [rightOutcome, middleOutcome, appOutcome])
+          expectCleanupRejection(result, [rightFailure]);
+
+        expect(reports).toHaveLength(1);
+        expectCleanupRejection({ status: "rejected", reason: reports[0] }, [rightFailure]);
+      }
+    } finally {
+      gate.resolve();
+      await Promise.allSettled([app.dispose(), middleDisposal, rightDisposal]);
+      window.close();
+    }
+  });
+}
+
+const deferredSiblingCases = [
+  ["deferred siblings", false, false, false],
+  ["a failed deferred attachment", false, true, false],
+  ["registered and deferred siblings", true, false, false],
+  ["a second reentrant ancestor", false, false, true],
+] as const;
+
+for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
+  test("reentrant Owner scanning completes " + name, async () => {
+    const window = new Window();
+    const firstGate = Promise.withResolvers<void>();
+    const secondGate = Promise.withResolvers<void>();
+    const innerGate = Promise.withResolvers<void>();
+    const observationFailure = new Error("first deferred observation failed");
+    const duplicateObservation = new Error("redundant attachment during Owner scan");
+    let ancestor!: Owner;
+    let middle!: Owner;
+    let inner!: Owner;
+    let innerSlot!: Owner;
+    let middleSlot!: Owner;
+    let first!: Owner;
+    let second!: Owner;
+    let firstDisposal: Promise<void> | undefined;
+    let secondDisposal: Promise<void> | undefined;
+    let innerDisposal: Promise<void> | undefined;
+    let middleDisposal: Promise<void> | undefined;
+    let reentered: Promise<void> | undefined;
+    let outerDisposal: Promise<void> | undefined;
+    let firstReads = 0;
+    let secondReads = 0;
+    let middleReads = 0;
+
+    const App = defineComponent((parent) => {
+      ancestor = new Owner(parent.context, parent, "ancestor");
+      middle = new Owner(parent.context, ancestor, "middle");
+      middleSlot = new Owner(parent.context, middle, "middle slot");
+      inner = new Owner(parent.context, middle, "inner");
+      innerSlot = new Owner(parent.context, inner, "inner slot");
+
+      const firstBranch = new Owner(parent.context, ancestor, "first branch");
+      const secondBranch = new Owner(parent.context, ancestor, "second branch");
+
+      first = new Owner(parent.context, firstBranch, "first");
+      second = new Owner(parent.context, secondBranch, "second");
+
+      first.onCleanup(() => {
+        firstBranch.suspend();
+        firstBranch.reparent(mixed ? middleSlot : innerSlot);
+
+        return firstGate.promise;
+      });
+      second.onCleanup(() => {
+        secondBranch.suspend();
+        secondBranch.reparent(innerSlot);
+
+        return secondGate.promise;
+      });
+      inner.onCleanup(() => innerGate.promise);
+      inner.onCleanup(() => {
+        firstDisposal = first.dispose();
+        secondDisposal = second.dispose();
+      });
+
+      return null;
+    });
+
+    const app = mount(window.document.body as unknown as Element, App, {});
+
+    try {
+      await app.settled();
+
+      const innerResult = inner.dispose();
+
+      innerDisposal = innerResult;
+
+      const firstResult = firstDisposal;
+      const secondResult = secondDisposal;
+
+      if (!firstResult || !secondResult) throw new Error("Expected both moved retirements");
+
+      expect(first.parent?.parent === (mixed ? middleSlot : innerSlot)).toBe(true);
+      expect(second.parent?.parent === innerSlot).toBe(true);
+      expect(first.parent?.children.includes(first)).toBe(false);
+      expect(second.parent?.children.includes(second)).toBe(false);
+
+      Object.defineProperty(firstResult, "constructor", {
+        configurable: true,
+        get() {
+          firstReads++;
+
+          if (firstReads === 1) {
+            if (nested) {
+              const middleResult = middle.dispose();
+
+              Object.defineProperty(middleResult, "constructor", {
+                configurable: true,
+                get() {
+                  middleReads++;
+
+                  if (middleReads !== 1) throw duplicateObservation;
+
+                  outerDisposal = app.dispose();
+
+                  return Promise;
+                },
+              });
+
+              try {
+                reentered = ancestor.dispose();
+              } finally {
+                Reflect.deleteProperty(middleResult, "constructor");
+              }
+            } else {
+              reentered = app.dispose();
+            }
+
+            if (failFirst) throw observationFailure;
+          } else if (!failFirst || firstReads !== 2) {
+            throw duplicateObservation;
+          }
+
+          return Promise;
+        },
+      });
+      Object.defineProperty(secondResult, "constructor", {
+        configurable: true,
+        get() {
+          secondReads++;
+
+          if (secondReads !== 1) throw duplicateObservation;
+
+          return Promise;
+        },
+      });
+
+      let middleResult: Promise<void>;
+
+      try {
+        middleResult = middle.dispose();
+        middleDisposal = middleResult;
+      } finally {
+        Reflect.deleteProperty(firstResult, "constructor");
+        Reflect.deleteProperty(secondResult, "constructor");
+      }
+
+      const ancestorResult = reentered;
+      const outerResult = outerDisposal;
+
+      if (!ancestorResult || (nested && !outerResult))
+        throw new Error("Expected reentry during the dependency scan");
+
+      const retirementResults = [middleResult, ancestorResult];
+
+      if (outerResult) retirementResults.push(outerResult);
+
+      const descendants = Promise.allSettled([innerResult, firstResult, secondResult]);
+      const retirements = Promise.allSettled(retirementResults);
+
+      expect(firstReads).toBe(failFirst ? 2 : 1);
+      expect(secondReads).toBe(1);
+      expect(middleReads).toBe(nested ? 1 : 0);
+
+      innerGate.resolve();
+      firstGate.resolve();
+
+      await Promise.all([innerResult, firstResult]);
+
+      for (const result of retirementResults)
+        expect(await Promise.race([result, Promise.resolve("pending")])).toBe("pending");
+
+      secondGate.resolve();
+
+      expect((await descendants).map((result) => result.status)).toStrictEqual([
+        "fulfilled",
+        "fulfilled",
+        "fulfilled",
+      ]);
+
+      const [middleOutcome, ancestorOutcome, ...outerOutcomes] = await retirements;
+
+      if (!middleOutcome || !ancestorOutcome) throw new Error("Expected both joined outcomes");
+
+      if (failFirst) {
+        const fault = cleanupObservationCause(middleOutcome, observationFailure);
+
+        expectCleanupRejection(ancestorOutcome, [fault]);
+      } else {
+        expect(middleOutcome.status).toBe("fulfilled");
+        expect(ancestorOutcome.status).toBe("fulfilled");
+        expect(outerOutcomes.map((result) => result.status)).toStrictEqual(
+          nested ? ["fulfilled"] : [],
+        );
+      }
+    } finally {
+      innerGate.resolve();
+      firstGate.resolve();
+      secondGate.resolve();
+      await Promise.allSettled([
+        app.dispose(),
+        innerDisposal,
+        firstDisposal,
+        secondDisposal,
+        middleDisposal,
+        reentered,
+        outerDisposal,
+      ]);
+      window.close();
+    }
+  });
+}
