@@ -1312,6 +1312,19 @@ libc.pthread_exit(None)
                             return original_sample_proc(target, stage)
 
                         with mock.patch.object(observer, "sample_proc", side_effect=lose_executable):
+                            with mock.patch.object(generation, "_complete_sample", return_value=None), mock.patch.object(
+                                generation, "_terminal_sample", None
+                            ):
+                                with self.assertRaisesRegex(observer.CaptureError, "sample has no prior image"):
+                                    installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
+
+                            wrong_parent_sample = (
+                                {**retained_sample[0], "ppid": generation.ppid + 1},
+                                *retained_sample[1:],
+                            )
+                            with mock.patch.object(generation, "_complete_sample", return_value=wrong_parent_sample):
+                                with self.assertRaisesRegex(observer.CaptureError, "sample has a mismatched parent"):
+                                    installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
                             installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
 
                             self.assertFalse(generation.current_image_complete)

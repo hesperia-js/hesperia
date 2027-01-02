@@ -35,9 +35,38 @@ export interface ReadonlyQueryParams<K extends string = string> extends Iterable
   toString(): string;
 }
 
+const queryApply = Reflect.apply;
+const queryExec = RegExp.prototype.exec;
+const loneQuerySurrogate = /[\uD800-\uDFFF]/u;
+const QuerySearchParams = URLSearchParams;
+const queryPrototype = QuerySearchParams.prototype;
+const queryDescriptor = Object.getOwnPropertyDescriptor;
+const queryDescriptors = Object.getOwnPropertyDescriptors(queryPrototype);
+const queryEntries = queryPrototype.entries;
+const queryHas = queryPrototype.has;
+const queryIteratorNext = (
+  queryApply(queryEntries, new URLSearchParams(), []) as IterableIterator<[string, string]>
+).next;
+const QueryMap = Map;
+const queryMapGet = Map.prototype.get;
+const queryMapSet = Map.prototype.set;
+const QuerySet = Set;
+const querySetAdd = Set.prototype.add;
+const querySetHas = Set.prototype.has;
+const queryCeil = Math.ceil;
+
+function isWellFormedQueryString(value: string): boolean {
+  return queryApply(queryExec, loneQuerySurrogate, [value]) === null;
+}
+
 /** Build an immutable query value without exposing the underlying mutable URLSearchParams. */
 export function readonlyQueryParams(search: string): ReadonlyQueryParams {
-  const params = new URLSearchParams(search);
+  const Constructor = URLSearchParams;
+  const params = new Constructor(search);
+  let exposed =
+    Constructor !== QuerySearchParams ||
+    queryDescriptor(queryPrototype, "size")?.get !== queryDescriptors.size.get;
+  const size = params.size;
 
   const deny = () => {
     throw new RenderFault(
@@ -46,25 +75,134 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
     );
   };
 
+  let reads = 0;
+  let firstValues: Map<string, string> | undefined;
+  let remaining: IterableIterator<[string, string]> | undefined;
+  let checks = 0;
+  let members: Map<string, Set<string>> | undefined;
+  let pendingMembers: IterableIterator<[string, string]> | undefined;
+
+  function delegate(
+    name: "get" | "has" | "getAll" | "keys" | "values" | "entries" | "forEach" | "toString",
+  ): URLSearchParams {
+    // A replacement can retain the receiver even if its getter returns the original method.
+    if (!exposed && queryDescriptor(queryPrototype, name)?.value !== queryDescriptors[name].value) {
+      exposed = true;
+      firstValues = undefined;
+      remaining = undefined;
+      members = undefined;
+      pendingMembers = undefined;
+    }
+
+    return params;
+  }
+
   const view: ReadonlyQueryParams = Object.freeze({
-    size: params.size,
-    get: (name: string) => params.get(name),
-    getAll: (name: string) => params.getAll(name),
-    has: (name: string, value?: string) =>
-      value === undefined ? params.has(name) : params.has(name, value),
-    keys: () => params.keys(),
-    values: () => params.values(),
-    entries: () => params.entries(),
-    [Symbol.iterator]: () => params.entries(),
+    size,
+    get: (name: string) => {
+      if (exposed || ++reads <= 32 || size < 32) return delegate("get").get(name);
+
+      if (typeof name !== "string" || !isWellFormedQueryString(name))
+        return delegate("get").get(name);
+
+      if (!firstValues) {
+        firstValues = new QueryMap<string, string>();
+        remaining = queryApply(queryEntries, params, []) as IterableIterator<[string, string]>;
+      }
+
+      const known = queryApply(queryMapGet, firstValues, [name]) as string | undefined;
+
+      if (known !== undefined) return known;
+
+      let budget = queryCeil(size / 512);
+
+      while (remaining && budget-- > 0) {
+        const entry = queryApply(queryIteratorNext, remaining, []) as IteratorResult<
+          [string, string]
+        >;
+
+        if (entry.done) {
+          remaining = undefined;
+          break;
+        }
+
+        const key = entry.value[0];
+        const value = entry.value[1];
+
+        if (queryApply(queryMapGet, firstValues, [key]) === undefined)
+          queryApply(queryMapSet, firstValues, [key, value]);
+
+        if (key === name) return value;
+      }
+
+      return remaining ? delegate("get").get(name) : null;
+    },
+    getAll: (name: string) => delegate("getAll").getAll(name),
+    has: (name: string, value?: string) => {
+      if (value === undefined) return delegate("has").has(name);
+
+      if (
+        exposed ||
+        typeof name !== "string" ||
+        typeof value !== "string" ||
+        !isWellFormedQueryString(name) ||
+        !isWellFormedQueryString(value)
+      )
+        return delegate("has").has(name, value);
+
+      if (!members) {
+        if (++checks <= 32) return delegate("has").has(name, value);
+
+        members = new QueryMap<string, Set<string>>();
+        pendingMembers = queryApply(queryEntries, params, []) as IterableIterator<[string, string]>;
+      }
+
+      const known = queryApply(queryMapGet, members, [name]) as Set<string> | undefined;
+
+      if (known && queryApply(querySetHas, known, [value])) return true;
+
+      // Spread the scan across misses. A hit in the indexed prefix needs no more work.
+      let budget = queryCeil((size + 1) / 64);
+
+      while (pendingMembers && budget-- > 0) {
+        const entry = queryApply(queryIteratorNext, pendingMembers, []) as IteratorResult<
+          [string, string]
+        >;
+
+        if (entry.done) {
+          pendingMembers = undefined;
+          break;
+        }
+
+        const key = entry.value[0];
+        const item = entry.value[1];
+        let values = queryApply(queryMapGet, members, [key]) as Set<string> | undefined;
+
+        if (!values) {
+          values = new QuerySet<string>();
+          queryApply(queryMapSet, members, [key, values]);
+        }
+
+        queryApply(querySetAdd, values, [item]);
+
+        if (key === name && item === value) return true;
+      }
+
+      return pendingMembers ? (queryApply(queryHas, params, [name, value]) as boolean) : false;
+    },
+    keys: () => delegate("keys").keys(),
+    values: () => delegate("values").values(),
+    entries: () => delegate("entries").entries(),
+    [Symbol.iterator]: () => delegate("entries").entries(),
 
     forEach(
       callback: (value: string, key: string, view: ReadonlyQueryParams) => void,
       thisArg?: unknown,
     ) {
-      params.forEach((value, key) => callback.call(thisArg, value, key, view));
+      delegate("forEach").forEach((value, key) => callback.call(thisArg, value, key, view));
     },
 
-    toString: () => params.toString(),
+    toString: () => delegate("toString").toString(),
     append: deny,
     delete: deny,
     set: deny,

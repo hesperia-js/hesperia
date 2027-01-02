@@ -384,17 +384,34 @@ async function run() {
     const reference = text.lastIndexOf("props.label");
 
     assert(reference >= 0);
+    const definitionRevision = document.version;
     const definitions = await vscode.commands.executeCommand(
       "vscode.executeDefinitionProvider",
       route,
       document.positionAt(reference + 1),
     );
 
-    assert(
-      definitions?.some(
-        (location) => (location.targetUri ?? location.uri).toString() === route.toString(),
-      ),
+    const matchingDefinition = definitions?.some(
+      (location) => (location.targetUri ?? location.uri).toString() === route.toString(),
     );
+
+    if (!matchingDefinition) {
+      const sampled = Array.isArray(definitions) ? definitions.slice(0, 32) : [];
+
+      receipt.definitionFailure = {
+        resultKind: Array.isArray(definitions) ? "array" : typeof definitions,
+        count: Array.isArray(definitions) ? definitions.length : 0,
+        sampled: sampled.length,
+        links: sampled.filter((location) => Boolean(location?.targetUri)).length,
+        locations: sampled.filter((location) => Boolean(location?.uri)).length,
+        matchingRoute: Boolean(matchingDefinition),
+        revisionBefore: definitionRevision,
+        revisionAfter: document.version,
+        closedAfter: document.isClosed,
+      };
+    }
+
+    assert(matchingDefinition);
     receipt.navigation = true;
 
     if (useOxlint && process.platform === "linux") {

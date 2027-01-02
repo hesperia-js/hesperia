@@ -28,8 +28,15 @@ import {
 import { installHistoryCloneAdapter } from "./history-platform.ts";
 
 const windows: Window[] = [];
+const navigationCleanup: (() => void)[] = [];
+
+function releaseNavigation() {
+  for (const release of navigationCleanup.splice(0).reverse()) release();
+}
 
 afterEach(() => {
+  releaseNavigation();
+
   for (const window of windows.splice(0)) window.close();
 });
 
@@ -318,6 +325,7 @@ test("route loading and page styles switch before effects, preserving shell and 
     routes: [leaf, laterLeaf, brokenLeaf],
   };
   const host = createRouteHost(runtime, window.document.body as unknown as Node);
+  const pushBeforeTracking = window.history.pushState;
   const router = createFilesystemRouter(
     window as unknown as globalThis.Window,
     runtime,
@@ -326,6 +334,8 @@ test("route loading and page styles switch before effects, preserving shell and 
     { pageCacheSize: 0 },
     styleRuntime,
   );
+
+  navigationCleanup.push(() => router.dispose());
 
   const abandonedNavigation = router.navigate("/slow", { history: "replace" });
 
@@ -480,7 +490,12 @@ test("route loading and page styles switch before effects, preserving shell and 
   expect(pageBodiesStarted).toBe(priorPageBodies + 1);
 
   const history = installHistoryTracking(window as unknown as globalThis.Window);
+
+  navigationCleanup.push(() => history.release());
+
   const reservation = reserveNavigation(window as unknown as globalThis.Window);
+
+  navigationCleanup.push(() => reservation.release());
 
   reservation.setHistoryTracker(history);
 
@@ -528,13 +543,13 @@ test("route loading and page styles switch before effects, preserving shell and 
 
   expect(enabled(window.document, ids.styles.page)).toBe(false);
 
-  reservation.release();
-
-  router.dispose();
+  releaseNavigation();
 
   host.dispose();
 
   runtime.owner.dispose();
+
+  expect(window.history.pushState).toBe(pushBeforeTracking);
 });
 
 test("filesystem route styles use the runtime document when the navigation window differs", async () => {

@@ -136,7 +136,6 @@ interface OwnerRetirementOperation {
   readonly mode: OwnerRetirementMode;
   readonly reportSynchronous: boolean;
   readonly failures: CleanupFailureSlot[];
-  readonly synchronousFailures: unknown[];
   readonly promise: Promise<void>;
   readonly dependencies: Set<OwnerRetirementOperation>;
   readonly dependencySlots: Map<OwnerRetirementOperation, CleanupFailureSlot>;
@@ -146,6 +145,7 @@ interface OwnerRetirementOperation {
   teardownFinished: boolean;
   incomplete: boolean;
   settled: boolean;
+  hasSynchronousFailure: boolean;
   synchronousReported: boolean;
   asynchronousReported: boolean;
 }
@@ -174,7 +174,13 @@ class CleanupRetirementCycleFault extends Error {
   }
 }
 
-const ownerRetirementOperations = new WeakMap<RuntimeContext, Set<OwnerRetirementOperation>>();
+interface ActiveOwnerRetirements {
+  readonly operations: Set<OwnerRetirementOperation>;
+  sharedDepth: number | undefined;
+  topologyVersion: number;
+}
+
+const ownerRetirementOperations = new WeakMap<RuntimeContext, ActiveOwnerRetirements>();
 const ownerRetirementByPromise = new WeakMap<Promise<void>, OwnerRetirementOperation>();
 const ownerRetirementByOwner = new WeakMap<Owner, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<Owner, Set<Promise<void>>>();
@@ -231,9 +237,9 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   const aggregate = cleanupFailureAggregate(operation.failures, "Component cleanup failed");
   const active = ownerRetirementOperations.get(operation.initiator.context);
 
-  active?.delete(operation);
+  active?.operations.delete(operation);
 
-  if (active?.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
+  if (active?.operations.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
   operation.dependencies.clear();
   operation.dependencySlots.clear();
 
@@ -285,18 +291,9 @@ function storeSynchronousIncompleteFailure(
   slot: CleanupFailureSlot,
   reason: unknown,
 ): void {
-  let synchronousIndex = 0;
+  recordCleanupFailureAtSlot(operation, slot, reason);
 
-  for (const current of operation.failures) {
-    if (current === slot) break;
-    if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
-  }
-
-  slot.asynchronous = false;
   slot.incomplete = true;
-  slot.state = "rejected";
-  slot.reason = reason;
-  operation.synchronousFailures.splice(synchronousIndex, 0, reason);
   operation.incomplete = true;
 }
 
@@ -355,11 +352,45 @@ function dependOnOwnerRetirement(
   }
 }
 
+function retirementDepth(initiator: Owner): number | undefined {
+  let depth = 0;
+
+  for (let parent = initiator.parent; parent; parent = parent.parent) {
+    // A move invalidates only the pending retirements in the moved owner's context.
+    if (parent.context !== initiator.context) return undefined;
+
+    depth++;
+  }
+
+  return depth;
+}
+
 function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
-  const active =
-    ownerRetirementOperations.get(operation.initiator.context) ??
-    new Set<OwnerRetirementOperation>();
-  const pending = [...active].filter((candidate) => !candidate.settled);
+  const { initiator } = operation;
+  const active = ownerRetirementOperations.get(initiator.context);
+
+  if (!active) {
+    ownerRetirementOperations.set(initiator.context, {
+      operations: new Set([operation]),
+      sharedDepth: retirementDepth(initiator),
+      topologyVersion: 0,
+    });
+
+    return;
+  }
+
+  // At equal depth no pending initiator can be an ancestor of another, even across lists.
+  const { sharedDepth, topologyVersion } = active;
+
+  if (sharedDepth !== undefined && sharedDepth === retirementDepth(initiator)) {
+    active.operations.add(operation);
+
+    return;
+  }
+
+  active.sharedDepth = undefined;
+
+  const pending = [...active.operations].filter((candidate) => !candidate.settled);
   const ancestors = pending
     .map((candidate) => ({
       operation: candidate,
@@ -371,8 +402,7 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     )
     .sort((left, right) => left.distance - right.distance);
 
-  active.add(operation);
-  ownerRetirementOperations.set(operation.initiator.context, active);
+  active.operations.add(operation);
 
   if (ancestors.length) {
     dependOnOwnerRetirement(ancestors[0]!.operation, operation);
@@ -383,12 +413,15 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   for (const candidate of pending) {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
-    const hasIntermediateOperation = pending.some(
-      (intermediate) =>
-        intermediate !== candidate &&
-        ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
-        ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
-    );
+    // Registering a Promise dependency can run a constructor getter that moves an owner.
+    const hasIntermediateOperation =
+      (sharedDepth === undefined || active.topologyVersion !== topologyVersion) &&
+      pending.some(
+        (intermediate) =>
+          intermediate !== candidate &&
+          ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
+          ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
+      );
 
     if (!hasIntermediateOperation) dependOnOwnerRetirement(operation, candidate);
   }
@@ -411,7 +444,6 @@ function makeOwnerRetirementOperation(
     mode,
     reportSynchronous,
     failures: [],
-    synchronousFailures: [],
     promise,
     dependencies: new Set(),
     dependencySlots: new Map(),
@@ -421,6 +453,7 @@ function makeOwnerRetirementOperation(
     teardownFinished: false,
     incomplete: false,
     settled: false,
+    hasSynchronousFailure: false,
     synchronousReported: false,
     asynchronousReported: false,
   };
@@ -439,7 +472,7 @@ function recordCleanupFailure(operation: OwnerRetirementOperation, reason: unkno
   };
 
   operation.failures.push(slot);
-  operation.synchronousFailures.push(reason);
+  operation.hasSynchronousFailure = true;
 }
 
 function recordCleanupFailureAtSlot(
@@ -447,17 +480,10 @@ function recordCleanupFailureAtSlot(
   slot: CleanupFailureSlot,
   reason: unknown,
 ): void {
-  let synchronousIndex = 0;
-
-  for (const current of operation.failures) {
-    if (current === slot) break;
-    if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
-  }
-
   slot.asynchronous = false;
   slot.state = "rejected";
   slot.reason = reason;
-  operation.synchronousFailures.splice(synchronousIndex, 0, reason);
+  operation.hasSynchronousFailure = true;
 }
 
 function storeCleanupObservationFault(
@@ -658,6 +684,14 @@ export class Owner {
       const index = this.parentOwner.children.indexOf(this);
 
       if (index >= 0) this.parentOwner.children.splice(index, 1);
+    }
+
+    // A cleanup can suspend a subtree and move an owner with a pending retirement.
+    const active = ownerRetirementOperations.get(this.context);
+
+    if (active) {
+      active.sharedDepth = undefined;
+      active.topologyVersion++;
     }
 
     this.parentOwner = parent;
@@ -868,7 +902,7 @@ export class Owner {
       operation.mode === "sync" &&
       operation.reportSynchronous &&
       !operation.synchronousReported &&
-      operation.synchronousFailures.length
+      operation.hasSynchronousFailure
     ) {
       operation.synchronousReported = true;
       const report = reportRetirementFailures(
