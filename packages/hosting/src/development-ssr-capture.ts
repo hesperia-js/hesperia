@@ -7,6 +7,11 @@ import { readClosedClosureBindingsV1, type ClosedClosureBindingsV1 } from "hespe
 import type { RouteManifest } from "hesperia/routing";
 import { snapshotDeploymentV1, type ResolvedDeploymentV1 } from "./deployment.ts";
 import {
+  assertDevelopmentRuntimeLeafNamespace,
+  assertDevelopmentRuntimeLeafReference,
+  assertDevelopmentRuntimeReference,
+} from "./development-runtime-reference.ts";
+import {
   captureInput,
   resolveMountPath,
   validateAssets,
@@ -958,8 +963,8 @@ export async function verifyDevelopmentSsrCapture(
       capturedFilenameKey(selectionSnapshot.projectRoot.physical, filename),
     ),
   );
+  const root = selectionSnapshot.projectRoot.physical;
   const bootstrapEdges = targets.server.checked.nativeRequestGraph.graph.edges.filter((edge) => {
-    const root = selectionSnapshot.projectRoot.physical;
     const frameworkSources = frameworkSourceKeys;
     const fromIsFramework = frameworkSources.has(capturedFilenameKey(root, edge.observed.from));
 
@@ -1082,6 +1087,39 @@ export async function verifyDevelopmentSsrCapture(
     throw new TypeError(
       "The actual native guard population differs from its issued primary request source",
     );
+
+  const { runtime, owner, nativeOwner } = selectionSnapshot.framework;
+
+  for (const [role, specifier, leaf] of [
+    ["Owner", "./owner.js", owner],
+    ["native-owner", "./native-owner.js", nativeOwner],
+  ] as const) {
+    const source = selectionSnapshot.frameworkSources.get(leaf.filename);
+    const edges = bootstrap.edges.filter(
+      ({ observed }) =>
+        observed.specifier === specifier &&
+        capturedFilenameKey(root, observed.from) === capturedFilenameKey(root, runtime.filename),
+    );
+    const [edge] = edges;
+
+    if (
+      !source ||
+      edges.length !== 1 ||
+      edge?.observed.outcome !== "resolved" ||
+      edge.result.kind !== "resolved" ||
+      capturedFilenameKey(root, edge.observed.resolvedFilename) !==
+        capturedFilenameKey(root, leaf.filename) ||
+      capturedFilenameKey(root, edge.result.filename) !==
+        capturedFilenameKey(root, leaf.filename) ||
+      edge.observed.resolvedDigest !== "sha256-" + source.sha256 ||
+      edge.result.digest !== "sha256-" + source.sha256
+    )
+      throw new TypeError(
+        `Development SSR ${role} reference differs from the checked Runtime re-export`,
+      );
+
+    await assertDevelopmentRuntimeLeafReference(role, leaf, source);
+  }
 
   const bridge = outputs.nativeStagedFiles.find((item) => item.kind === "native-owner-bridge");
 
@@ -5584,39 +5622,50 @@ function canonicalFileURL(value: unknown, filename: string, label: string): stri
   return value;
 }
 
-function snapshotNamespaceReference(
-  value: unknown,
-  label: string,
-): DevelopmentSsrNamespaceReferenceV1 {
+function readNamespaceReference(value: unknown, label: string) {
   const fields = readExactFields(value, ["filename", "moduleURL", "namespace"], label);
   const filename = assertCanonicalAbsoluteFilename(
     nonemptyString(fields.get("filename"), `${label}.filename`),
     `${label}.filename`,
   );
   const moduleURL = canonicalFileURL(fields.get("moduleURL"), filename, `${label}.moduleURL`);
-  const namespace = fields.get("namespace");
+
+  return { filename, moduleURL, namespace: fields.get("namespace") };
+}
+
+function snapshotNamespaceReference(
+  value: unknown,
+  label: string,
+): DevelopmentSsrNamespaceReferenceV1 {
+  const { filename, moduleURL, namespace } = readNamespaceReference(value, label);
 
   assertModuleNamespace(namespace, `${label}.namespace`);
 
   return Object.freeze({ filename, moduleURL, namespace });
 }
 
-function snapshotFrameworkReferences(value: unknown): DevelopmentSsrFrameworkReferencesV1 {
+function snapshotFrameworkReferences(
+  value: unknown,
+  sources: ReadonlyMap<string, DevelopmentSsrFrameworkSourceV1>,
+): DevelopmentSsrFrameworkReferencesV1 {
   const fields = readExactFields(
     value,
     ["runtime", "owner", "nativeOwner", "scheduler", "aeolia", "hosting"],
     "development SSR framework references",
   );
-  const runtime = snapshotNamespaceReference(
+  const runtime = readNamespaceReference(
     fields.get("runtime"),
     "development SSR runtime reference",
   );
+
+  assertDevelopmentRuntimeReference(runtime, sources.get(runtime.filename));
+
   const ownerFields = readExactFields(
     fields.get("owner"),
     ["filename", "moduleURL", "namespace", "exportName", "constructorValue"],
     "development SSR Owner reference",
   );
-  const ownerBase = snapshotNamespaceReference(
+  const ownerBase = readNamespaceReference(
     {
       filename: ownerFields.get("filename"),
       moduleURL: ownerFields.get("moduleURL"),
@@ -5624,6 +5673,9 @@ function snapshotFrameworkReferences(value: unknown): DevelopmentSsrFrameworkRef
     },
     "development SSR Owner reference",
   );
+
+  assertDevelopmentRuntimeLeafNamespace(ownerBase.namespace, "Owner");
+
   const schedulerFields = readExactFields(
     fields.get("scheduler"),
     ["filename", "moduleURL", "namespace", "exportName", "constructorValue"],
@@ -5650,10 +5702,12 @@ function snapshotFrameworkReferences(value: unknown): DevelopmentSsrFrameworkRef
       "Development SSR Owner/Scheduler references do not retain their exact constructors",
     );
 
-  const nativeOwner = snapshotNamespaceReference(
+  const nativeOwner = readNamespaceReference(
     fields.get("nativeOwner"),
     "development SSR native-owner reference",
   );
+
+  assertDevelopmentRuntimeLeafNamespace(nativeOwner.namespace, "native-owner");
   const aeolia = snapshotNamespaceReference(
     fields.get("aeolia"),
     "development SSR Aeolia reference",
@@ -5681,13 +5735,14 @@ function snapshotFrameworkReferences(value: unknown): DevelopmentSsrFrameworkRef
   );
 
   const framework = Object.freeze({
-    runtime,
+    runtime: Object.freeze(runtime),
     owner: Object.freeze({
       ...ownerBase,
+      namespace: ownerBase.namespace,
       exportName: "Owner" as const,
       constructorValue: ownerValue,
     }),
-    nativeOwner,
+    nativeOwner: Object.freeze({ ...nativeOwner, namespace: nativeOwner.namespace }),
     scheduler: Object.freeze({
       ...schedulerBase,
       exportName: "Scheduler" as const,
@@ -5853,7 +5908,7 @@ function readIssuedSelection(value: unknown): IssuedSelectionSnapshotInputV1 {
 
   const frameworkSources = snapshotFrameworkSources(fields.get("frameworkSources"));
   const frameworkManifests = snapshotFrameworkManifests(fields.get("frameworkManifests"));
-  const framework = snapshotFrameworkReferences(fields.get("framework"));
+  const framework = snapshotFrameworkReferences(fields.get("framework"), frameworkSources);
 
   assertFrameworkRows(framework, frameworkSources, frameworkManifests);
   const attemptFields = readExactFields(

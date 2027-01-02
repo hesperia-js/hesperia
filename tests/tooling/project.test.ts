@@ -7354,6 +7354,306 @@ export default function Page() { return <main>{value.join(",")}</main>; }`;
     });
   }, 90_000);
 
+  test("development SSR accepts the captured native policy and refuses changed or misordered policy", async () => {
+    const signal = AbortSignal.timeout(45_000);
+    const root = await createNativeSsrProject(nativeSsrBunHonoTarget);
+    const control = await createNativeSsrControlDirectory();
+    const harness = join(control, "native-policy.mjs");
+    const receipt = join(control, "native-policy-receipt.json");
+    const toolingModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/tooling/src/project.ts"),
+    );
+    const hostingModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/hosting/src/internal/index.ts"),
+    );
+    const runtimeReferenceModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/hosting/src/development-runtime-reference.ts"),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+error.tsx"),
+      "export default function RootError() { return <main>Root error</main>; }",
+    );
+    await writeFile(
+      harness,
+      `import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import {
+  developmentFrameworkRoleFilenamesFromInputCut,
+  prepareDevelopmentProjectLocal,
+  validateDevelopmentSsrInputCutResolverGraphs,
+} from ${JSON.stringify(toolingModule.href)};
+import { resolveDevelopmentNativeTargetPolicy } from ${JSON.stringify(hostingModule.href)};
+import {
+  assertDevelopmentRuntimeLeafBindings,
+  assertDevelopmentRuntimeLeafNamespace,
+  assertDevelopmentRuntimeLeafReference,
+  assertDevelopmentRuntimeReference,
+} from ${JSON.stringify(runtimeReferenceModule.href)};
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = process.cwd();
+const expectedPolicy = resolveDevelopmentNativeTargetPolicy(${JSON.stringify(nativeSsrBunHonoTarget)});
+const completed = new Error("Native resolver policy checks completed");
+const assertDevelopmentOwnerReference = (reference, source) =>
+  assertDevelopmentRuntimeLeafReference("Owner", reference, source);
+
+await assert.rejects(
+  prepareDevelopmentProjectLocal(root, {
+    requestId: randomUUID(),
+    async continueWithSelection({ inputCut }) {
+      const { browser, server } = validateDevelopmentSsrInputCutResolverGraphs(root, inputCut, expectedPolicy);
+      const policy = inputCut.resolvers.server.nativePolicy;
+
+      assert.equal(browser.mode, "development");
+      assert.equal(server.mode, "development");
+      assert.deepEqual(server.policy, policy);
+      assert.deepEqual(Object.keys(policy), [
+        "version", "binding", "moduleABI", "runtimeVersion", "conditions", "externalModules", "provenance",
+      ]);
+      assert.ok(policy.externalModules.includes("bun"));
+
+      const [composition, ...otherCompositions] = inputCut.routes.compositions;
+
+      assert.equal(composition.view, "page");
+      assert.equal(composition.errors.length, 1);
+      assert.equal(composition.errors[0].routeNodeId, "/");
+      assert.equal(composition.errors[0].filename, "src/routes/+error.tsx");
+      const roles = developmentFrameworkRoleFilenamesFromInputCut(root, inputCut, server);
+      const sourceFor = (selected) => {
+        const filename = resolve(root, selected);
+        const captured = server.sources.find((source) => resolve(root, source.filename) === filename);
+        assert.ok(captured);
+        return {
+          filename,
+          moduleURL: pathToFileURL(filename).href,
+          packageName: "hesperia",
+          bytes: new Blob([captured.source]),
+          sha256: captured.digest.slice("sha256-".length),
+        };
+      };
+      const runtimeSource = sourceFor(roles.runtime);
+      const ownerSource = sourceFor(roles.owner);
+      const runtimeNamespace = await import(runtimeSource.moduleURL);
+      const ownerNamespace = await import(ownerSource.moduleURL);
+
+      assertDevelopmentRuntimeReference(
+        { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: runtimeNamespace },
+        runtimeSource,
+      );
+      assert.throws(
+        () => assertDevelopmentRuntimeReference(
+          { filename: ownerSource.filename, moduleURL: ownerSource.moduleURL, namespace: runtimeNamespace },
+          ownerSource,
+        ),
+        { name: "TypeError", message: "Development SSR Runtime source is not the executing Hosting package entry" },
+      );
+      assert.throws(
+        () => assertDevelopmentRuntimeReference(
+          { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: ownerNamespace },
+          runtimeSource,
+        ),
+        { name: "TypeError", message: "Development SSR Runtime reference is not the exact live Hosting namespace" },
+      );
+
+      const ownerReference = {
+        filename: ownerSource.filename, moduleURL: ownerSource.moduleURL, namespace: ownerNamespace,
+      };
+      await assertDevelopmentOwnerReference(ownerReference, ownerSource);
+
+      const copiedOwner = Object.freeze(
+        Object.defineProperties({}, Object.getOwnPropertyDescriptors(ownerNamespace)),
+      );
+      await assert.rejects(
+        assertDevelopmentOwnerReference({ ...ownerReference, namespace: copiedOwner }, ownerSource),
+        { name: "TypeError", message: "Development SSR Owner reference is not the exact live Hosting namespace" },
+      );
+
+      const alternateOwnerPath = resolve(import.meta.dir, "alternate-owner.mjs");
+      await writeFile(
+        alternateOwnerPath,
+        "export { Owner, RenderFault } from " + JSON.stringify(ownerSource.moduleURL) + ";",
+        { flag: "wx" },
+      );
+      const alternateOwner = await import(pathToFileURL(alternateOwnerPath).href);
+      assert.notEqual(alternateOwner, ownerNamespace);
+      assert.equal(alternateOwner.Owner, ownerNamespace.Owner);
+      assert.equal(alternateOwner.RenderFault, ownerNamespace.RenderFault);
+      await assert.rejects(
+        assertDevelopmentOwnerReference({ ...ownerReference, namespace: alternateOwner }, ownerSource),
+        { name: "TypeError", message: "Development SSR Owner reference is not the exact live Hosting namespace" },
+      );
+      await assert.rejects(
+        assertDevelopmentOwnerReference(
+          { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: ownerNamespace },
+          runtimeSource,
+        ),
+        { name: "TypeError", message: "Development SSR Owner source is not the executing Hosting package leaf" },
+      );
+
+      const nativeOwnerSource = sourceFor(roles.nativeOwner);
+      const nativeOwnerNamespace = await import(nativeOwnerSource.moduleURL);
+      const nativeOwnerReference = {
+        filename: nativeOwnerSource.filename,
+        moduleURL: nativeOwnerSource.moduleURL,
+        namespace: nativeOwnerNamespace,
+      };
+
+      assertDevelopmentRuntimeLeafNamespace(nativeOwnerNamespace, "native-owner");
+      await assertDevelopmentRuntimeLeafReference("native-owner", nativeOwnerReference, nativeOwnerSource);
+      assert.throws(
+        () => assertDevelopmentRuntimeLeafNamespace(
+          Object.freeze(Object.defineProperties({}, Object.getOwnPropertyDescriptors(nativeOwnerNamespace))),
+          "native-owner",
+        ),
+        { name: "TypeError", message: "Development SSR native-owner reference must retain a live module namespace" },
+      );
+
+      const foreignFactoryPath = resolve(import.meta.dir, "foreign-native-factory.mjs");
+      await writeFile(
+        foreignFactoryPath,
+        "export function createNativeModuleRuntime() {} export { createNativeModuleEntryBridge } from " +
+          JSON.stringify(nativeOwnerSource.moduleURL) + ";",
+        { flag: "wx" },
+      );
+      const foreignFactory = await import(pathToFileURL(foreignFactoryPath).href);
+
+      assertDevelopmentRuntimeLeafNamespace(foreignFactory, "native-owner");
+      assert.notEqual(foreignFactory.createNativeModuleRuntime, nativeOwnerNamespace.createNativeModuleRuntime);
+      assert.equal(foreignFactory.createNativeModuleEntryBridge, nativeOwnerNamespace.createNativeModuleEntryBridge);
+      assert.throws(
+        () => assertDevelopmentRuntimeLeafBindings(foreignFactory, "native-owner"),
+        { name: "TypeError", message: "Development SSR native-owner exports do not match the executing Hosting Runtime" },
+      );
+      await assert.rejects(
+        assertDevelopmentRuntimeLeafReference("Owner", nativeOwnerReference, nativeOwnerSource),
+        { name: "TypeError", message: "Development SSR Owner source is not the executing Hosting package leaf" },
+      );
+
+      const withComposition = (selected) => ({
+        ...inputCut,
+        routes: { ...inputCut.routes, compositions: [selected, ...otherCompositions] },
+      });
+
+      assert.throws(
+        () => developmentFrameworkRoleFilenamesFromInputCut(
+          root, withComposition({ ...composition, unknownField: true }), server,
+        ),
+        { name: "ProjectError", message: "development SSR framework role composition has unknown or missing fields" },
+      );
+      assert.throws(
+        () => developmentFrameworkRoleFilenamesFromInputCut(
+          root,
+          withComposition({
+            ...composition,
+            errors: [{ ...composition.errors[0], routeNodeId: 0 }],
+          }),
+          server,
+        ),
+        { name: "ProjectError", message: "development SSR framework role composition.errors[0].routeNodeId must be a nonempty string" },
+      );
+
+      const withPolicy = (nativePolicy) => ({
+        ...inputCut,
+        resolvers: {
+          ...inputCut.resolvers,
+          server: { ...inputCut.resolvers.server, nativePolicy },
+        },
+      });
+      const externalModules = policy.externalModules.filter((name) => name !== "bun");
+
+      assert.equal(externalModules.includes("bun"), false);
+      assert.throws(
+        () => validateDevelopmentSsrInputCutResolverGraphs(
+          root, withPolicy({ ...policy, externalModules }), expectedPolicy,
+        ),
+        { name: "ProjectError", message: "The development SSR native resolver cut differs from the actual captured native policy" },
+      );
+
+      const { runtimeVersion, ...policyFields } = policy;
+      const reordered = { runtimeVersion, ...policyFields };
+
+      assert.deepEqual(reordered, policy);
+      assert.equal(Object.keys(reordered)[0], "runtimeVersion");
+      assert.throws(
+        () => validateDevelopmentSsrInputCutResolverGraphs(root, withPolicy(reordered), expectedPolicy),
+        { name: "TypeError", message: "development native resolver cut.policy has unexpected, missing or misordered own fields" },
+      );
+
+      return Promise.reject(completed);
+    },
+  }),
+  { name: "ProjectError", message: completed.message },
+);
+
+await writeFile(
+  ${JSON.stringify(receipt)},
+  JSON.stringify([
+    "captured-cut-accepted",
+    "composition-accepted",
+    "runtime-entry-accepted",
+    "wrong-runtime-source-refused",
+    "unequal-runtime-namespace-refused",
+    "canonical-owner-accepted",
+    "copied-owner-refused",
+    "same-exports-owner-refused",
+    "wrong-owner-source-refused",
+    "canonical-native-owner-accepted",
+    "copied-native-owner-refused",
+    "wrong-native-owner-binding-refused",
+    "wrong-runtime-leaf-role-refused",
+    "unknown-composition-field-refused",
+    "malformed-error-role-refused",
+    "missing-bun-refused",
+    "misordered-policy-refused",
+  ]),
+  { flag: "wx" },
+);
+`,
+    );
+    signal.throwIfAborted();
+
+    const child = Bun.spawn([process.execPath, "--conditions=development", harness], {
+      cwd: root,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      signal,
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+
+    if (code !== 0)
+      throw new Error(
+        "Native resolver policy fixture exited with code " + code + "\n" + stdout + stderr,
+      );
+
+    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual([
+      "captured-cut-accepted",
+      "composition-accepted",
+      "runtime-entry-accepted",
+      "wrong-runtime-source-refused",
+      "unequal-runtime-namespace-refused",
+      "canonical-owner-accepted",
+      "copied-owner-refused",
+      "same-exports-owner-refused",
+      "wrong-owner-source-refused",
+      "canonical-native-owner-accepted",
+      "copied-native-owner-refused",
+      "wrong-native-owner-binding-refused",
+      "wrong-runtime-leaf-role-refused",
+      "unknown-composition-field-refused",
+      "malformed-error-role-refused",
+      "missing-bun-refused",
+      "misordered-policy-refused",
+    ]);
+  });
+
   test("ProjectServer.close joins a held bridge before the staged entry import", async () => {
     await withNativeLoadHolderProjectServer(
       async ({

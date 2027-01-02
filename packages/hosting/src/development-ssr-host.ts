@@ -36,6 +36,7 @@ import { assertSafeServerArtifactPath } from "./hosting-record.ts";
 import { snapshotDeploymentV1 } from "./deployment.ts";
 import * as activeServerRequest from "./server-request.ts";
 import { resolveDevelopmentNativeTargetPolicy } from "./native-target-policy.ts";
+import { assertDevelopmentRuntimeReference } from "./development-runtime-reference.ts";
 import type { TargetedHostResource } from "./targeted-host.ts";
 import type { HostingAssetRecord, HostingPublicFileRecord, ServerRequestEntry } from "./index.ts";
 
@@ -523,7 +524,11 @@ function assertFrameworkReferences(
       reference.moduleURL.length === 0 ||
       reference.namespace === null ||
       typeof reference.namespace !== "object" ||
-      Object.getPrototypeOf(reference.namespace) !== null ||
+      // The capture verifier joins both Runtime leaves to Hosting's exact live imports.
+      (label !== "runtime" &&
+        label !== "owner" &&
+        label !== "native-owner" &&
+        Object.getPrototypeOf(reference.namespace) !== null) ||
       Object.isExtensible(reference.namespace)
     )
       throw new TypeError(
@@ -546,6 +551,8 @@ function assertFrameworkReferences(
       throw new TypeError(
         `Development SSR ${label} reference is outside its retained canonical source map`,
       );
+
+    if (label === "runtime") assertDevelopmentRuntimeReference(reference, row);
 
     urls.add(reference.moduleURL);
   }

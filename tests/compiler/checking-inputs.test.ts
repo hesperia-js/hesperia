@@ -56,6 +56,7 @@ import {
 } from "../../packages/compiler/src/module-resolution.ts";
 import { generatePageDeclarations } from "../../packages/compiler/src/page-types.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
+import { resumeCheckingDeclaration } from "../../packages/compiler/src/render-emission.ts";
 import {
   captureStructuralEvidence,
   createStructuralTypeCapture,
@@ -831,6 +832,77 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
         },
       ],
     });
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("generated resume imports require declarations from the actual checked pair", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = "resume-checking-paired-view.tsx";
+  const session = await openCheckingProject(
+    [{ filename, source: "export function Page() { return <main>Resume</main>; }" }],
+    { root },
+  );
+
+  try {
+    const runtime = "hesperia/runtime";
+    const renderIdentity = "resume-checking-paired-view";
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const selected = resume.modules.get(filename);
+    const serverResult = server.modules.get(filename);
+    const moduleId = selected?.renderPlan?.moduleId;
+    const names = selected?.resumeExports;
+
+    if (!selected || !serverResult || !moduleId || !names?.definitions)
+      throw new Error("The checked pair did not emit its resume descriptor and definition exports");
+
+    expect(server.checking.diagnostics).toEqual([]);
+    expect(resume.checking.diagnostics).toEqual([]);
+
+    const declaration = resumeCheckingDeclaration(
+      server,
+      resume,
+      filename,
+      moduleId,
+      selected,
+      runtime,
+    );
+
+    if (!declaration) throw new Error("The checked resume result did not issue its declaration");
+
+    expect(declaration).toContain("export declare const " + names.descriptors + ":");
+    expect(declaration).toContain("export declare const " + names.definitions + ":");
+    expect(
+      resumeCheckingDeclaration(server, resume, filename, moduleId, serverResult, runtime),
+    ).toBeUndefined();
+
+    const consumer = {
+      filename: "resume-checking-bound-consumer.mts",
+      source: [
+        'const selected = await import("./resume-checking-bound-exports.mjs");',
+        "export const descriptors = [...selected[" + JSON.stringify(names.descriptors) + "]];",
+        "export const definitions = [...selected[" + JSON.stringify(names.definitions) + "]];",
+      ].join("\n"),
+    };
+    const checking = {
+      root,
+      additionalFiles: [{ filename: "resume-checking-bound-exports.d.mts", source: declaration }],
+    };
+
+    expect((await checkProjectModules([consumer], checking)).diagnostics).toEqual([]);
+    const mismatched = await checkProjectModules(
+      [
+        {
+          ...consumer,
+          source: consumer.source + '\nexport const wrong = selected["unissuedResumeExport"];',
+        },
+      ],
+      checking,
+    );
+
+    expect(mismatched.diagnostics.map(({ code }) => code)).toEqual(["TS7053"]);
   } finally {
     await session.dispose();
   }
