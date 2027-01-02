@@ -25,7 +25,10 @@ import {
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
 import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
-import { classifyCreatorCliInterrupt } from "../tooling/create-hesperia-conpty-helper.ts";
+import {
+  classifyCreatorCliInterrupt,
+  classifyCreatorCliProbe,
+} from "../tooling/create-hesperia-conpty-helper.ts";
 
 const temporaryRoots: string[] = [];
 const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
@@ -360,6 +363,7 @@ interface ObservedProgress {
     | "creator-refusal"
     | "routing-phase";
   readonly creatorCancellation?: string;
+  readonly creatorArmProbe?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
   readonly creatorSourceSet?: {
@@ -645,6 +649,64 @@ test("Creator ConPTY interrupt evidence binds the checked CLI and fallback sampl
   ]) {
     expect(classifyCreatorCliInterrupt({ ...input, ...refusal })).toBe("unknown");
   }
+
+  const arm = { nonce, parentPid: 10, pid: 20, installerPid: 30 };
+  const armed = { ...input, arm };
+
+  expect(classifyCreatorCliProbe(armed)).toEqual({
+    interrupt: "before-fallback-exit",
+    probe: "armed-matched",
+  });
+  expect(classifyCreatorCliProbe({ ...armed, sample: undefined })).toEqual({
+    interrupt: "observed-order-unknown",
+    probe: "armed-matched",
+  });
+
+  const missing = { ...armed, callback: undefined, sample: undefined };
+
+  expect(classifyCreatorCliProbe(missing)).toEqual({
+    interrupt: "unknown",
+    probe: "armed-missing",
+  });
+
+  for (const badArm of [
+    undefined,
+    null,
+    { ...arm, nonce: invocation },
+    { ...arm, pid: 21 },
+    { ...arm, parentPid: 11 },
+    { ...arm, installerPid: 20 },
+    { ...arm, raw: "unapproved" },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...missing, arm: badArm })).toEqual({
+      interrupt: "unknown",
+      probe: "arm-unconfirmed",
+    });
+  }
+
+  for (const refused of [
+    { callback: null, sample: undefined },
+    { callback: undefined },
+    { arm: { ...arm, installerPid: 31 } },
+    { callback: { ...callback, nonce: invocation } },
+    { sample: { ...callback, pid: 21 } },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...armed, ...refused })).toEqual({
+      interrupt: "unknown",
+      probe: "armed-rejected",
+    });
+  }
+
+  for (const refused of [
+    { ambiguous: true },
+    { parent: undefined },
+    { parent: { ...parent, exitCode: 130 } },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...armed, ...refused })).toEqual({
+      interrupt: "unknown",
+      probe: "unknown",
+    });
+  }
 });
 
 function creatorCancellationFixture() {
@@ -794,6 +856,62 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
       control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
         ?.creatorCancellation,
     ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length));
+  }
+
+  const probeLine = (state: string) => "HESPERIA_CREATOR_ARM_PROBE " + state + "\r\n";
+  const unknownV4 = v4(extended, "unknown");
+  const matchedV4 = v4(extended, "before-fallback-exit");
+  const otherFile = start.replace(creator, "other.test.ts");
+
+  for (const [v4Line, state] of [
+    [unknownV4, "arm-unconfirmed"],
+    [unknownV4, "armed-missing"],
+    [unknownV4, "armed-rejected"],
+    [matchedV4, "armed-matched"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + v4Line + probeLine(state) + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure"),
+    ).toMatchObject({
+      creatorCancellation: v4Line.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length),
+      creatorArmProbe: state,
+    });
+  }
+
+  for (const [v4Line, probe, channel, scope, terminal] of [
+    [unknownV4, probeLine("armed-matched"), "stderr", start, failure],
+    [matchedV4, probeLine("armed-missing"), "stderr", start, failure],
+    [unknownV4, probeLine("unapproved/raw"), "stderr", start, failure],
+    [unknownV4, probeLine("armed-missing").repeat(2), "stderr", start, failure],
+    [unknownV4, "unrelated\n" + probeLine("armed-missing"), "stderr", start, failure],
+    [unknownV4, probeLine("armed-missing"), "stdout", start, failure],
+    [unknownV4, probeLine("armed-missing"), "stderr", otherFile, failure],
+    [unknownV4, probeLine("armed-missing"), "stderr", start, "(fail) wrong title\n"],
+    [unknownV4, probeLine("armed-missing"), "stderr", start + "(pass) extra\n", failure],
+    [v4(refused, "unknown"), probeLine("armed-missing"), "stderr", start, failure],
+    [extended, probeLine("armed-missing"), "stderr", start, failure],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(scope + v4Line + probe + terminal);
+
+    expect(await readObservedBytes((stream) => control.observe(stream, channel), input, 1)).toEqual(
+      input,
+    );
+    expect(control.observations().some((row) => row.creatorArmProbe !== undefined)).toBe(false);
+
+    if (scope === start && channel === "stderr" && terminal === failure) {
+      const fields = v4Line.trim().replace(/^HESPERIA_CREATOR_CANCEL_V[24] /u, "");
+
+      expect(
+        control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+          ?.creatorCancellation,
+      ).toBe(fields);
+    }
   }
 
   const foreign = marker

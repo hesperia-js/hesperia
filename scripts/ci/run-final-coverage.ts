@@ -814,6 +814,9 @@ export function ordinaryCoverageProgress(
     "cancels an explicit Elysia JSON install after the local postinstall starts";
   const cancellationFile = "tests/tooling/create-hesperia.test.ts";
   const cancellationMarker = /^\s*HESPERIA_CREATOR_CANCEL/u;
+  const creatorArmMarker = /^\s*HESPERIA_CREATOR_ARM_PROBE/u;
+  const creatorArmRecord =
+    /^HESPERIA_CREATOR_ARM_PROBE (unknown|arm-unconfirmed|armed-missing|armed-rejected|armed-matched)$/u;
   const creatorReceiptRefusal =
     /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?(?: \[source-set invocation=([1-9]|1[0-9]) command=(metadata|refused|admitted) sourceIndex=([0-4]) reason=(unexpected|missing|duplicate|identity)\])?$/u;
   const creatorCaptureStages = new Set([
@@ -952,6 +955,8 @@ export function ordinaryCoverageProgress(
     let support: Record<string, unknown> | undefined;
     let supportSeen = false;
     let creatorCancellation: string | undefined;
+    let creatorArmProbe: string | undefined;
+    let previousCancellationV4 = false;
     let cancellationRefused = false;
     let cancellationScopeLost = false;
     const frames: string[] = [];
@@ -959,6 +964,8 @@ export function ordinaryCoverageProgress(
 
     function resetEvidence(): void {
       creatorCancellation = undefined;
+      creatorArmProbe = undefined;
+      previousCancellationV4 = false;
       cancellationRefused = false;
       support = undefined;
       supportSeen = false;
@@ -988,6 +995,7 @@ export function ordinaryCoverageProgress(
           observed,
           last: detail === undefined ? last : undefined,
           creatorCancellation: phase === "failure" ? creatorCancellation : undefined,
+          creatorArmProbe: phase === "failure" && creatorCancellation ? creatorArmProbe : undefined,
           creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
           creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
           creatorSourceSet: phase === "creator-refusal" ? creatorSourceSet : undefined,
@@ -1014,6 +1022,10 @@ export function ordinaryCoverageProgress(
     }
 
     function handleLine(line: string): void {
+      const followsV4 = previousCancellationV4;
+
+      previousCancellationV4 = false;
+
       const group = /^(::group::|##\[group\])(.+):$/u.exec(line);
       const path = group?.[2]?.replaceAll("\\", "/");
 
@@ -1062,6 +1074,34 @@ export function ordinaryCoverageProgress(
       if (/^\s*(?:::(?:end)?group::|##\[(?:end)?group\])/iu.test(displayed)) {
         cancellationScopeLost = true;
         creatorCancellation = undefined;
+      }
+
+      if (file === cancellationFile && creatorArmMarker.test(displayed)) {
+        creatorArmProbe = undefined;
+
+        const probe = creatorArmRecord.exec(line)?.[1];
+        const interruptUnknown = creatorCancellation?.endsWith("cliInterrupt=unknown");
+
+        if (
+          channel === "stderr" &&
+          observed === 8 &&
+          !cancellationScopeLost &&
+          followsV4 &&
+          creatorCancellation !== undefined &&
+          line === displayed &&
+          size + 1 <= 512 &&
+          probe !== undefined &&
+          (probe === "unknown" ||
+            (creatorCancellation.includes("receipt=match ") &&
+              creatorCancellation.includes("result=1 failure=0 ") &&
+              creatorCancellation.includes("cliSettlement=natural-") &&
+              (probe !== "armed-matched" || !interruptUnknown) &&
+              (probe !== "armed-missing" || interruptUnknown)))
+        ) {
+          creatorArmProbe = probe;
+        }
+
+        return;
       }
 
       if (file === cancellationFile && cancellationMarker.test(displayed)) {
@@ -1161,6 +1201,7 @@ export function ordinaryCoverageProgress(
           }
 
           cancellationRefused = creatorCancellation === undefined;
+          previousCancellationV4 = !cancellationRefused && detail?.[1] === "4";
         } else {
           creatorCancellation = undefined;
           cancellationRefused = true;

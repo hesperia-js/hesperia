@@ -505,6 +505,11 @@ function creatorLocalInstallerPreloadSource(observeConptyInterrupt = false): str
           "      installerPid = child.pid;",
           "      installerSpawns += 1;",
           "      if (installerSpawns > 1) invalidateInterrupt();",
+          "      else {",
+          '        try { writeFileSync(ready + ".cli-interrupt-armed", JSON.stringify({',
+          "          nonce, pid: process.pid, parentPid: process.ppid, installerPid,",
+          '        }), { flag: "wx" }); } catch {}',
+          "      }",
           "    }",
           "    return child;",
         ]

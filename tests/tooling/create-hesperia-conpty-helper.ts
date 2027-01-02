@@ -416,7 +416,7 @@ function processId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-export function classifyCreatorCliInterrupt(input: {
+interface CreatorCliInterruptEvidence {
   readonly invocation: string;
   readonly nonce: string;
   readonly wrapperPid: number;
@@ -427,9 +427,10 @@ export function classifyCreatorCliInterrupt(input: {
   readonly callback: unknown;
   readonly sample: unknown;
   readonly ambiguous: boolean;
-}): CreatorCliInterrupt {
+}
+
+function checkedCreatorCliParent(input: CreatorCliInterruptEvidence) {
   const parent = privateRecord(input.parent);
-  const callback = privateRecord(input.callback);
 
   if (
     input.ambiguous ||
@@ -442,7 +443,22 @@ export function classifyCreatorCliInterrupt(input: {
     parent.inherited !== true ||
     parent.exitCode !== input.exitCode ||
     !processId(parent.childPid) ||
-    parent.childPid === input.wrapperPid ||
+    parent.childPid === input.wrapperPid
+  ) {
+    return undefined;
+  }
+
+  return parent;
+}
+
+export function classifyCreatorCliInterrupt(
+  input: CreatorCliInterruptEvidence,
+): CreatorCliInterrupt {
+  const parent = checkedCreatorCliParent(input);
+  const callback = privateRecord(input.callback);
+
+  if (
+    !parent ||
     !callback ||
     Object.keys(callback).length !== 5 ||
     callback.signal !== "SIGINT" ||
@@ -468,6 +484,59 @@ export function classifyCreatorCliInterrupt(input: {
     )
     ? "before-fallback-exit"
     : "unknown";
+}
+
+type CreatorCliProbe =
+  | "unknown"
+  | "arm-unconfirmed"
+  | "armed-missing"
+  | "armed-rejected"
+  | "armed-matched";
+
+export function classifyCreatorCliProbe(
+  input: CreatorCliInterruptEvidence & { readonly arm: unknown },
+): { readonly interrupt: CreatorCliInterrupt; readonly probe: CreatorCliProbe } {
+  const parent = checkedCreatorCliParent(input);
+
+  if (!parent) return { interrupt: "unknown", probe: "unknown" };
+
+  const interrupt = classifyCreatorCliInterrupt(input);
+  const arm = privateRecord(input.arm);
+
+  if (
+    !arm ||
+    Object.keys(arm).length !== 4 ||
+    arm.nonce !== input.nonce ||
+    arm.pid !== parent.childPid ||
+    arm.parentPid !== input.wrapperPid ||
+    !processId(arm.installerPid) ||
+    arm.installerPid === arm.pid ||
+    arm.installerPid === arm.parentPid
+  ) {
+    return { interrupt, probe: "arm-unconfirmed" };
+  }
+
+  if (input.callback === undefined) {
+    return {
+      interrupt: "unknown",
+      probe: input.sample === undefined ? "armed-missing" : "armed-rejected",
+    };
+  }
+
+  if (interrupt === "unknown" || privateRecord(input.callback)?.installerPid !== arm.installerPid) {
+    return { interrupt: "unknown", probe: "armed-rejected" };
+  }
+
+  return { interrupt, probe: "armed-matched" };
+}
+
+function readCreatorCliEvidence(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    // Only a missing file can support an absence claim. Bad contents and failed reads refuse.
+    return privateRecord(error)?.code === "ENOENT" ? undefined : null;
+  }
 }
 
 function readCreatorCliInterrupt(
@@ -516,6 +585,44 @@ function readCreatorCliInterrupt(
   } catch {
     return "unknown";
   }
+}
+
+function readCreatorCliProbe(
+  readyPath: string,
+  profile: string | undefined,
+  runId: string | undefined,
+  nonce: string | undefined,
+  matched: CreatorConptyReceipt | undefined,
+  fallback: string,
+): ReturnType<typeof classifyCreatorCliProbe> {
+  const invocation = matched?.checkedInvocation;
+  const exitCode = matched?.result?.exitCode;
+
+  if (
+    !matched ||
+    !profile ||
+    !runId ||
+    !nonce ||
+    !invocation ||
+    typeof exitCode !== "number" ||
+    !/^creator-cli-[1-9][0-9]*-[0-9a-f-]{36}$/u.test(invocation)
+  ) {
+    return { interrupt: "unknown", probe: "unknown" };
+  }
+
+  return classifyCreatorCliProbe({
+    invocation,
+    nonce,
+    wrapperPid: matched.wrapperPid,
+    exitCode,
+    runId,
+    fallback,
+    parent: readCreatorCliEvidence(join(dirname(profile), "creator-parents", invocation + ".json")),
+    arm: readCreatorCliEvidence(readyPath + ".cli-interrupt-armed"),
+    callback: readCreatorCliEvidence(readyPath + ".cli-interrupt"),
+    sample: readCreatorCliEvidence(readyPath + ".fallback-interrupt"),
+    ambiguous: readCreatorCliEvidence(readyPath + ".cli-interrupt-invalid") !== undefined,
+  });
 }
 
 export async function runCreatorWithConpty(input: {
@@ -839,6 +946,17 @@ export async function runCreatorWithConpty(input: {
       ];
 
       writeSync(2, fields.join(" ") + "\n");
+
+      const { probe } = readCreatorCliProbe(
+        input.readyPath,
+        profile,
+        input.env.HESPERIA_COVERAGE_RUN_ID,
+        wrapperNonce,
+        matched,
+        fallback,
+      );
+
+      writeSync(2, "HESPERIA_CREATOR_ARM_PROBE " + probe + "\n");
     } catch {
       // Diagnostic failure must preserve the original transport outcome.
     }
