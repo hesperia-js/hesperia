@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { grpcBrowser } from "@hesperia/grpc/browser-build";
@@ -17,6 +19,126 @@ function writeChannelDiagnostic(message) {
     process.stderr.write(message + "\n");
   } catch {
     // A reporting error must not replace the startup error.
+  }
+}
+
+/** @typedef {{ filename: string, digest: string }} ChannelSourceIdentity */
+/** @typedef {{ kind: string, filename?: string, digest?: string }} ChannelEdgeResult */
+
+/** @param {Blob | undefined} blob */
+async function boundedClosureStamp(blob) {
+  if (!blob) return { state: "absent" };
+  if (blob.size > 64 * 1024 * 1024) return { state: "too-large", bytes: blob.size };
+
+  const hash = createHash("sha256");
+  const reader = blob.stream().getReader();
+
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+
+      if (chunk.done) break;
+      hash.update(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return { state: "hashed", bytes: blob.size, sha256: hash.digest("hex") };
+}
+
+/**
+ * @param {string} filename
+ * @param {number} matches
+ * @param {ReadonlyArray<{ index: number, row: ChannelSourceIdentity }>} selected
+ * @param {ReadonlyArray<{ result: ChannelEdgeResult }>} edges
+ * @param {Blob | undefined} producer
+ * @param {Blob} readback
+ */
+async function reportServerInventoryMismatch(
+  filename,
+  matches,
+  selected,
+  edges,
+  producer,
+  readback,
+) {
+  try {
+    const input = basename(filename);
+
+    if (!["registry.js", "from-binary.js", "proto-int64.js"].includes(input)) return;
+
+    const [before, after] = await Promise.all([
+      boundedClosureStamp(producer),
+      boundedClosureStamp(readback),
+    ]);
+    const inventoriesAgree =
+      before.state === "hashed" && after.state === "hashed"
+        ? before.bytes === after.bytes && before.sha256 === after.sha256
+        : null;
+    const [left, right] = selected;
+
+    if (!left || !right) return;
+
+    const files = await Promise.allSettled(
+      selected.map(({ row }) => stat(row.filename, { bigint: true })),
+    );
+    const [leftFile, rightFile] = files;
+    const fileIdentity =
+      leftFile?.status === "fulfilled" &&
+      rightFile?.status === "fulfilled" &&
+      leftFile.value.ino > 0n &&
+      rightFile.value.ino > 0n
+        ? leftFile.value.dev === rightFile.value.dev && leftFile.value.ino === rightFile.value.ino
+          ? "equal"
+          : "distinct"
+        : "unavailable";
+
+    const rowEvidence = selected.map(({ index, row }) => {
+      const firstEdges = [];
+      let edgeCount = 0;
+
+      for (const [edgeIndex, { result }] of edges.entries()) {
+        if (
+          result.kind !== "resolved" ||
+          result.filename !== row.filename ||
+          result.digest !== row.digest
+        )
+          continue;
+
+        edgeCount++;
+        if (firstEdges.length < 2) firstEdges.push(edgeIndex);
+      }
+
+      return { index, edgeCount, firstEdges };
+    });
+
+    writeChannelDiagnostic(
+      "Channel server inventory " +
+        JSON.stringify({
+          input,
+          matches,
+          before,
+          after,
+          inventoriesAgree,
+          rawSpellingEqual: left.row.filename === right.row.filename,
+          lexicalKeyEqual:
+            resolve(left.row.filename).replaceAll("\\", "/").toLowerCase() ===
+            resolve(right.row.filename).replaceAll("\\", "/").toLowerCase(),
+          recordedDigestEqual: left.row.digest === right.row.digest,
+          syncRealpathMatchesInput: selected.map(({ row }) => {
+            try {
+              return realpathSync.native(row.filename) === filename;
+            } catch {
+              return null;
+            }
+          }),
+          fileIdentity,
+          rows: rowEvidence,
+        }),
+    );
+  } catch {
+    writeChannelDiagnostic("Channel server inventory unavailable");
   }
 }
 
@@ -301,6 +423,11 @@ const prepared = await prepareBuild(root).catch(
   },
 );
 
+const preparedClosure =
+  process.platform === "win32" && "serverFiles" in prepared
+    ? prepared.serverFiles.get("closure-evidence.json")
+    : undefined;
+
 reportStartup("phase publish");
 
 const directory = await writeBuild(root, prepared).catch(failStartup);
@@ -392,14 +519,31 @@ for (const input of inputs.files) {
     const graph = targets[role].delivered.resolverGraph;
     const expected = role === "server" ? input.original : input.browser;
     let matches = 0;
+    let rowIndex = 0;
+    const duplicateWitness = process.platform === "win32" && role === "server" ? [] : undefined;
 
     assert.equal(targets[role].buildIdentity, buildIdentity);
 
     for (const row of graph.sources) {
+      const index = rowIndex++;
+
       if (basename(row.filename) !== basename(input.filename)) continue;
       if ((await realpath(row.filename)) !== input.filename) continue;
       assert.ok(row.source === expected, "Unexpected Channel dependency bytes for " + role);
       matches++;
+
+      if (duplicateWitness && duplicateWitness.length < 2) duplicateWitness.push({ index, row });
+    }
+
+    if (duplicateWitness && matches > 1) {
+      await reportServerInventoryMismatch(
+        input.filename,
+        matches,
+        duplicateWitness,
+        graph.edges,
+        preparedClosure,
+        closure,
+      );
     }
 
     assert.equal(matches, 1, "Expected a single Channel dependency for " + role);

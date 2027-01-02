@@ -158,8 +158,16 @@ export async function verifyInstalledChannelResume(
       if (matching.length !== 1 || transfers.length !== 1)
         throw new Error("Page Channels and rendered output do not belong to one frame");
 
+      if (document.documentElement.hasAttribute("data-channel-panel-installs"))
+        throw new Error("Unexpected Channel Panel effect install before resume");
+
+      if (document.documentElement.hasAttribute("data-channel-panel-disposals"))
+        throw new Error("Unexpected Channel Panel effect disposal before resume");
+
       return {
         entry: entry.src,
+        carrier: ordinary.length === 1 ? "ordinary" : "progressive",
+        placement: matching[0]!.output === document ? "document" : "template",
         transfers: matching.map(({ transfer }) => transfer),
         first,
         second,
@@ -212,14 +220,39 @@ export async function verifyInstalledChannelResume(
     await page.evaluate(async (entry) => {
       await import(entry);
     }, capture.entry);
-    assert.equal(
-      await first.evaluate((node) => node === document.getElementById("channel-first")),
-      true,
-    );
-    assert.equal(
-      await second.evaluate((node) => node === document.getElementById("channel-second")),
-      true,
-    );
+    const adopted = await captured.evaluate(({ carrier, placement, first, second }) => {
+      const panel = (node: Element, id: string) => ({
+        same: node === document.getElementById(id),
+        connected: node.isConnected,
+        liveCount: document.querySelectorAll("#" + id).length,
+      });
+
+      const scope = document.documentElement.dataset.channelScope;
+
+      return {
+        carrier,
+        placement,
+        readyState: document.readyState,
+        scope: scope === "attached" || scope === "revoked" ? scope : "other",
+        first: panel(first, "channel-first"),
+        second: panel(second, "channel-second"),
+      };
+    });
+
+    if (
+      process.platform === "linux" &&
+      idlePolicy === "short" &&
+      (!adopted.first.same || !adopted.second.same)
+    ) {
+      console.info("installed Channel Panel identity", {
+        idlePolicy,
+        ...adopted,
+        pageErrorCount: Math.min(errors.length, 3),
+      });
+    }
+
+    assert.equal(adopted.first.same, true);
+    assert.equal(adopted.second.same, true);
     const inspect = async (expected: { starts: number; stops: number; messages: string[] }) => {
       await page.locator("#inspect-channel").click({ timeout: 15_000 });
       await page.waitForFunction(
@@ -246,6 +279,19 @@ export async function verifyInstalledChannelResume(
       ) as ChannelActivity;
     };
     const scopeState = () => page.locator("html").getAttribute("data-channel-scope");
+    const assertPanelEffects = async (disposals: string[]): Promise<void> => {
+      const effects = await page.evaluate(() => {
+        const markers = document.documentElement.dataset;
+
+        return {
+          installs: markers.channelPanelInstalls?.split(",").filter(Boolean).sort() ?? [],
+          disposals: markers.channelPanelDisposals?.split(",").filter(Boolean) ?? [],
+        };
+      });
+
+      assert.deepEqual(effects.installs, ["first", "second"]);
+      assert.deepEqual(effects.disposals, disposals);
+    };
     const waitForCleanups = async (count: number): Promise<void> => {
       await page.waitForFunction(
         (count) => document.documentElement.dataset.channelViewCleanups === String(count),
@@ -318,6 +364,8 @@ export async function verifyInstalledChannelResume(
     const initial = await inspect({ starts: 0, stops: 0, messages: [] });
 
     assert.equal(initial.starts, 0, "Page adoption opened the transport prematurely");
+    assert.deepEqual(initial.cleanups, []);
+    await assertPanelEffects([]);
     assert.equal(initial.idlePolicy, idlePolicy);
     assert.equal(await scopeState(), "attached");
     await page.locator("#send-first").click();
@@ -331,9 +379,16 @@ export async function verifyInstalledChannelResume(
       null,
       { timeout: 15_000 },
     );
+    await assertPanelEffects([]);
     await page.locator("#remove-first").click();
     await page.locator("#channel-first").waitFor({ state: "detached", timeout: 15_000 });
     await waitForCleanups(1);
+    await assertPanelEffects(["first"]);
+    assert.equal(await first.evaluate((node) => node.isConnected), false);
+    assert.equal(
+      await second.evaluate((node) => node === document.getElementById("channel-second")),
+      true,
+    );
     await page.locator("#send-second").click();
     await page.waitForFunction(
       () => document.getElementById("outcome-second")?.textContent === "sent",
@@ -361,6 +416,7 @@ export async function verifyInstalledChannelResume(
     await page.locator("#remove-second").click();
     await page.locator("#channel-second").waitFor({ state: "detached", timeout: 15_000 });
     await waitForCleanups(2);
+    await assertPanelEffects(["first", "second"]);
     const messages = ["first", "second"];
 
     if (idlePolicy === "short") {

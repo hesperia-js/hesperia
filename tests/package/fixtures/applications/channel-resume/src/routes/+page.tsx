@@ -7,7 +7,22 @@ function Panel(props: Component.Props<{ name: string }>) {
   const outcome = client.state("idle");
   const name = props.name();
 
-  client.cleanup(() => recordPanelCleanup(name));
+  client.cleanup(() => {
+    if (typeof window === "undefined") recordPanelCleanup(name);
+  });
+
+  client.effect(() => {
+    if (typeof window === "undefined") return;
+
+    const markers = document.documentElement.dataset;
+
+    markers.channelPanelInstalls = (markers.channelPanelInstalls ?? "") + name + ",";
+
+    return () => {
+      markers.channelPanelDisposals = (markers.channelPanelDisposals ?? "") + name + ",";
+      recordPanelCleanup(name);
+    };
+  });
 
   return (
     <section id={"channel-" + name}>
