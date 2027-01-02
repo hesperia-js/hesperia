@@ -985,6 +985,361 @@ describe("browser component lifetimes", () => {
     }
   });
 
+  for (const [title, transition, rejects = false, retireReplacement = false] of [
+    ["late child disposer runs without a parent transition", "none"],
+    ["late child disposer runs after its parent suspends during child cleanup", "suspend"],
+    ["late child disposer runs after its parent suspends and resumes during cleanup", "resume"],
+    ["late child disposer keeps its rejection after its parent resumes", "resume", true],
+    ["a child remounted on resume has an independent retirement", "suspend", false, true],
+  ] as const) {
+    test(title, async () => {
+      const trigger = new Signal.State(false);
+      const failure = new Error("late disposer failed");
+      const replacementFailure = new Error("replacement cleanup failed");
+      const generations: { owner: Owner; events: string[] }[] = [];
+      const reports: unknown[] = [];
+      let parent!: Owner;
+      let joined!: Promise<void>;
+      let outcome!: Promise<unknown>;
+      const Child = defineComponent((owner) => {
+        const first = generations.length === 0;
+        const events: string[] = [];
+        const client = createClient(owner);
+
+        generations.push({ owner, events });
+
+        client.effect(() => {
+          if (!trigger.get()) {
+            events.push("initial");
+
+            return () => {
+              events.push("initial disposer");
+            };
+          }
+
+          events.push("rerun");
+          joined = owner.dispose();
+          outcome = joined.catch((error: unknown) => error);
+          events.push("returned");
+
+          return () => {
+            events.push("late disposer");
+
+            if (rejects) throw failure;
+          };
+        });
+
+        client.cleanup(() => {
+          events.push("child cleanup");
+
+          if (!first && retireReplacement) throw replacementFailure;
+          if (transition !== "none") parent.suspend();
+          if (transition === "resume") parent.resume();
+        });
+
+        return null;
+      });
+      const App = defineComponent((owner) => {
+        parent = owner;
+
+        return component(owner, Child, {});
+      });
+      const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+      try {
+        await app.settled();
+        expect(generations).toHaveLength(1);
+        const original = generations[0]!;
+
+        expect(original.events).toStrictEqual(["initial"]);
+
+        trigger.set(true);
+        await app.settled();
+
+        expect(generations).toHaveLength(1);
+        expect(original.owner.dispose()).toBe(joined);
+        const result = await outcome;
+        const originalEvents = [
+          "initial",
+          "initial disposer",
+          "rerun",
+          "child cleanup",
+          "returned",
+          "late disposer",
+        ];
+
+        expect(original.events).toStrictEqual(originalEvents);
+
+        if (rejects) {
+          if (!(result instanceof AggregateError)) throw new Error("Child cleanup should fail");
+
+          expect(result.errors).toHaveLength(1);
+          expect(result.errors[0]).toBe(failure);
+        } else expect(result).toBeUndefined();
+
+        expect(original.owner.state).toBe("destroyed");
+        expect(parent.state).toBe(transition === "suspend" ? "suspended" : "mounted");
+
+        if (transition === "suspend" && !retireReplacement) parent.resume();
+
+        trigger.set(false);
+        await app.settled();
+
+        if (retireReplacement) {
+          expect(generations).toHaveLength(1);
+          expect(original.events).toStrictEqual(originalEvents);
+
+          parent.resume();
+          await app.settled();
+        }
+
+        if (transition === "suspend") {
+          expect(generations).toHaveLength(2);
+          const replacement = generations[1]!;
+
+          expect(replacement.owner).not.toBe(original.owner);
+          expect(replacement.owner.identity).toBe(original.owner.identity);
+          expect(replacement.owner.generation).toBeGreaterThan(original.owner.generation);
+          expect(original.owner.state).toBe("destroyed");
+          expect(replacement.owner.state).toBe("mounted");
+          expect(replacement.events).toStrictEqual(["initial"]);
+        }
+
+        if (retireReplacement) {
+          const replacement = generations[1]!;
+          const replacementJoin = replacement.owner.dispose();
+          const replacementResult = await replacementJoin.catch((error: unknown) => error);
+
+          expect(replacementJoin).not.toBe(joined);
+          expect(replacement.owner.dispose()).toBe(replacementJoin);
+
+          if (!(replacementResult instanceof AggregateError)) {
+            throw new Error("Replacement cleanup should fail");
+          }
+
+          expect(replacementResult.errors).toHaveLength(1);
+          expect(replacementResult.errors[0]).toBe(replacementFailure);
+          expect(replacement.owner.state).toBe("destroyed");
+        }
+
+        await app.dispose();
+
+        expect(generations).toHaveLength(transition === "suspend" ? 2 : 1);
+        expect(original.owner.dispose()).toBe(joined);
+        expect(await original.owner.dispose().catch((error: unknown) => error)).toBe(result);
+        expect(original.events).toStrictEqual(originalEvents);
+
+        if (transition === "suspend") {
+          const replacement = generations[1]!;
+
+          expect(replacement.owner.state).toBe("destroyed");
+          expect(replacement.events).toStrictEqual([
+            "initial",
+            "child cleanup",
+            "initial disposer",
+          ]);
+        }
+
+        expect(reports).toStrictEqual([]);
+      } finally {
+        await app.dispose().catch(() => undefined);
+      }
+    });
+  }
+
+  for (const [title, fails] of [
+    ["overlapping child and app retirement joins successful cleanup once", false],
+    ["overlapping child and app retirement preserves cleanup invocation order", true],
+  ] as const) {
+    test(title, async () => {
+      const trigger = new Signal.State(false);
+      const childFailure = new Error("C");
+      const parentFailure = new Error("P");
+      const lateFailure = new Error("L");
+      const events: string[] = [];
+      const reports: unknown[] = [];
+      let childOwner!: Owner;
+      let childJoin!: Promise<void>;
+      let appJoin!: Promise<void>;
+      let childOutcome!: Promise<unknown>;
+      let appOutcome!: Promise<unknown>;
+      const Child = defineComponent((owner) => {
+        childOwner = owner;
+        const client = createClient(owner);
+
+        client.cleanup(() => {
+          events.push("C");
+
+          if (fails) throw childFailure;
+        });
+
+        client.effect(() => {
+          if (!trigger.get()) return;
+
+          childJoin = owner.dispose();
+          childOutcome = childJoin.catch((error: unknown) => error);
+          appJoin = app.dispose();
+          appOutcome = appJoin.catch((error: unknown) => error);
+
+          return () => {
+            events.push("L");
+
+            if (fails) throw lateFailure;
+          };
+        });
+
+        return null;
+      });
+      const App = defineComponent((owner) => {
+        createClient(owner).cleanup(() => {
+          events.push("P");
+
+          if (fails) throw parentFailure;
+        });
+
+        return component(owner, Child, {});
+      });
+      const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual([]);
+
+        trigger.set(true);
+        await app.settled();
+
+        expect(childOwner.dispose()).toBe(childJoin);
+        expect(app.dispose()).toBe(appJoin);
+        expect(childJoin).not.toBe(appJoin);
+
+        const [childResult, appResult] = await Promise.all([childOutcome, appOutcome]);
+
+        expect(events).toStrictEqual(["C", "P", "L"]);
+        expect(reports).toStrictEqual([]);
+
+        if (!fails) {
+          expect(childResult).toBeUndefined();
+          expect(appResult).toBeUndefined();
+
+          return;
+        }
+
+        if (!(childResult instanceof AggregateError) || !(appResult instanceof AggregateError)) {
+          throw new Error("Expected separate child and app retirement failures");
+        }
+
+        expect(childResult).not.toBe(appResult);
+        expect(childResult.errors).toHaveLength(2);
+        expect(childResult.errors[0]).toBe(childFailure);
+        expect(childResult.errors[1]).toBe(lateFailure);
+        expect(await childOwner.dispose().catch((error: unknown) => error)).toBe(childResult);
+        expect(await app.dispose().catch((error: unknown) => error)).toBe(appResult);
+        expect(appResult.errors).toHaveLength(3);
+        expect(appResult.errors[0]).toBe(childFailure);
+        expect(appResult.errors[1]).toBe(parentFailure);
+        expect(appResult.errors[2]).toBe(lateFailure);
+      } finally {
+        await app.dispose().catch(() => undefined);
+      }
+    });
+  }
+
+  test("a late disposer precedes nested retirement failures through a returned alias", async () => {
+    const trigger = new Signal.State(false);
+    const sharedFailure = new Error("shared cleanup failure");
+    const lateFailure = new Error("late cleanup failure");
+    const calls: string[] = [];
+    const reports: unknown[] = [];
+    let releaseChild!: () => void;
+    let rejectChild!: (reason: unknown) => void;
+    const pendingChild = new Promise<void>((resolve, reject) => {
+      releaseChild = resolve;
+      rejectChild = reject;
+    });
+    let childJoin!: Promise<void>;
+    let appJoin!: Promise<void>;
+    let childOutcome!: Promise<unknown>;
+    let appOutcome!: Promise<unknown>;
+    let appFinished = false;
+    const Child = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => {
+        calls.push("child");
+        return pendingChild;
+      });
+
+      client.effect(() => {
+        if (!trigger.get()) return;
+
+        childJoin = owner.dispose();
+        childOutcome = childJoin.catch((error: unknown) => error);
+
+        return () => {
+          calls.push("late");
+          appJoin = app.dispose();
+          appOutcome = appJoin
+            .catch((error: unknown) => error)
+            .then((outcome) => {
+              appFinished = true;
+              return outcome;
+            });
+
+          throw lateFailure;
+        };
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => {
+        calls.push("parent alias");
+        return childJoin;
+      });
+
+      client.cleanup(() => {
+        calls.push("parent failure");
+        throw sharedFailure;
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    try {
+      await app.settled();
+      expect(calls).toStrictEqual([]);
+
+      trigger.set(true);
+      await app.settled();
+
+      expect(calls).toStrictEqual(["child", "late", "parent failure", "parent alias"]);
+      expect(app.dispose()).toBe(appJoin);
+      expect(appFinished).toBe(false);
+
+      rejectChild(sharedFailure);
+      const [childError, appError] = await Promise.all([childOutcome, appOutcome]);
+
+      if (!(childError instanceof AggregateError) || !(appError instanceof AggregateError)) {
+        throw new Error("Expected the child and app retirement failures");
+      }
+
+      expect(childError.errors).toHaveLength(2);
+      expect(childError.errors[0]).toBe(sharedFailure);
+      expect(childError.errors[1]).toBe(lateFailure);
+      expect(appError.errors).toHaveLength(3);
+      expect(appError.errors[0]).toBe(sharedFailure);
+      expect(appError.errors[1]).toBe(lateFailure);
+      expect(appError.errors[2]).toBe(sharedFailure);
+      expect(reports).toStrictEqual([]);
+    } finally {
+      releaseChild();
+      await app.dispose().catch(() => undefined);
+    }
+  });
+
   test("a disposing effect that throws without returning a disposer still retires", async () => {
     const failure = new Error("effect body");
     const reports: unknown[] = [];

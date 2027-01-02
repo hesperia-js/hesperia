@@ -119,12 +119,18 @@ export interface RuntimeContext {
 
 type CleanupSlotState = "pending" | "fulfilled" | "rejected";
 
+interface CleanupRejection {
+  readonly order: number;
+  readonly reason: unknown;
+}
+
 interface CleanupFailureSlot {
+  readonly order: number;
   asynchronous: boolean;
   incomplete: boolean;
   state: CleanupSlotState;
   reason?: unknown;
-  causes?: readonly unknown[];
+  causes?: readonly CleanupRejection[];
   reportable?: boolean;
 }
 
@@ -142,6 +148,7 @@ interface OwnerRetirementOperation {
   readonly resolve: () => void;
   readonly reject: (reason: unknown) => void;
   pending: number;
+  rejections?: readonly CleanupRejection[];
   teardownFinished: boolean;
   incomplete: boolean;
   settled: boolean;
@@ -185,6 +192,7 @@ const ownerRetirementByPromise = new WeakMap<Promise<void>, OwnerRetirementOpera
 const ownerRetirementByOwner = new WeakMap<Owner, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<Owner, Set<Promise<void>>>();
 const actualOwnerInstances = new WeakSet<Owner>();
+let nextCleanupOrder = 0;
 
 function bindOwnerRetirementAliases(owner: Owner, operation: OwnerRetirementOperation): void {
   ownerRetirementByOwner.set(owner, operation);
@@ -202,27 +210,41 @@ function observeSyncRetirementPromise(operation: OwnerRetirementOperation): void
   nativeReflectApply(nativePromiseThen, operation.promise, [undefined, () => undefined]);
 }
 
-function cleanupFailureAggregate(
+function cleanupRejections(
   failures: readonly CleanupFailureSlot[],
-  message: string,
-): AggregateError | undefined {
-  const reasons = failures
-    .filter((failure) => failure.state === "rejected")
-    .flatMap((failure) => failure.causes ?? [failure.reason]);
+): CleanupRejection[] | undefined {
+  let rejections: CleanupRejection[] | undefined;
 
-  return reasons.length ? new AggregateError(reasons, message) : undefined;
+  for (const failure of failures) {
+    if (failure.state !== "rejected") continue;
+
+    rejections ??= [];
+
+    if (failure.causes) {
+      for (const cause of failure.causes) rejections.push(cause);
+    } else rejections.push({ order: failure.order, reason: failure.reason });
+  }
+
+  return rejections?.sort((first, second) => first.order - second.order);
+}
+
+function cleanupFailureAggregate(rejections: readonly CleanupRejection[]): AggregateError {
+  return new AggregateError(
+    rejections.map(({ reason }) => reason),
+    "Component cleanup failed",
+  );
 }
 
 function reportRetirementFailures(
   operation: OwnerRetirementOperation,
   failures: readonly CleanupFailureSlot[],
 ): { readonly threw: boolean; readonly reason?: unknown } {
-  const aggregate = cleanupFailureAggregate(failures, "Component cleanup failed");
+  const rejections = cleanupRejections(failures);
 
-  if (!aggregate) return { threw: false };
+  if (!rejections) return { threw: false };
 
   try {
-    reportFault(operation.initiator, aggregate);
+    reportFault(operation.initiator, cleanupFailureAggregate(rejections));
 
     return { threw: false };
   } catch (reason) {
@@ -234,7 +256,7 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   if (operation.settled || !operation.teardownFinished || operation.pending !== 0) return;
 
   operation.settled = true;
-  const aggregate = cleanupFailureAggregate(operation.failures, "Component cleanup failed");
+  const rejections = cleanupRejections(operation.failures);
   const active = ownerRetirementOperations.get(operation.initiator.context);
 
   active?.operations.delete(operation);
@@ -243,19 +265,23 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   operation.dependencies.clear();
   operation.dependencySlots.clear();
 
-  if (aggregate) operation.reject(aggregate);
-  else operation.resolve();
+  if (rejections) {
+    operation.rejections = rejections;
+    operation.reject(cleanupFailureAggregate(rejections));
 
-  if (operation.mode !== "sync" || operation.asynchronousReported) return;
+    if (operation.mode === "sync" && !operation.asynchronousReported) {
+      const asynchronousFailures = operation.failures.filter(
+        (failure) => failure.asynchronous && failure.reportable !== false,
+      );
 
-  const asynchronousFailures = operation.failures.filter(
-    (failure) => failure.asynchronous && failure.reportable !== false,
-  );
+      if (asynchronousFailures.length) {
+        operation.asynchronousReported = true;
+        reportRetirementFailures(operation, asynchronousFailures);
+      }
+    }
+  } else operation.resolve();
 
-  if (asynchronousFailures.length) {
-    operation.asynchronousReported = true;
-    reportRetirementFailures(operation, asynchronousFailures);
-  }
+  operation.failures.length = 0;
 }
 
 function retirementDependsOn(
@@ -305,6 +331,7 @@ function dependOnOwnerRetirement(
   if (operation.settled || operation.dependencies.has(dependency)) return;
 
   const slot: CleanupFailureSlot = dependencySlot ?? {
+    order: nextCleanupOrder++,
     asynchronous: false,
     incomplete: false,
     state: "pending",
@@ -337,10 +364,7 @@ function dependOnOwnerRetirement(
         slot.state = "rejected";
         slot.reason = reason;
         slot.incomplete = dependency.incomplete;
-        slot.causes =
-          reason instanceof AggregateError && reason.message === "Component cleanup failed"
-            ? [...reason.errors]
-            : [reason];
+        slot.causes = dependency.rejections;
         operation.incomplete ||= dependency.incomplete;
         operation.pending--;
         finishOwnerRetirement(operation);
@@ -465,6 +489,7 @@ function makeOwnerRetirementOperation(
 
 function recordCleanupFailure(operation: OwnerRetirementOperation, reason: unknown): void {
   const slot: CleanupFailureSlot = {
+    order: nextCleanupOrder++,
     asynchronous: false,
     incomplete: false,
     state: "rejected",
@@ -1003,6 +1028,7 @@ export class Owner {
 
   private invokeCleanup(cleanup: () => unknown, operation: OwnerRetirementOperation): void {
     const slot: CleanupFailureSlot = {
+      order: nextCleanupOrder++,
       asynchronous: false,
       incomplete: false,
       state: "pending",
@@ -1019,6 +1045,7 @@ export class Owner {
 
   private invokeRelease(release: () => unknown, operation: OwnerRetirementOperation): void {
     const slot: CleanupFailureSlot = {
+      order: nextCleanupOrder++,
       asynchronous: false,
       incomplete: false,
       state: "pending",
@@ -1176,7 +1203,7 @@ export function runCleanup<T>(cleanup: () => T): T {
 export function holdEffectCleanup(owner: Owner): (cleanup: (() => void) | undefined) => void {
   const operation = ownerRetirementByOwner.get(owner);
 
-  if (!operation || owner.state !== "cleaning") {
+  if (!operation || operation.teardownFinished || operation.settled) {
     throw new Error("Effect cleanup requires an active Owner retirement");
   }
 
@@ -1184,15 +1211,21 @@ export function holdEffectCleanup(owner: Owner): (cleanup: (() => void) | undefi
 
   return (cleanup) => {
     try {
-      if (cleanup) runCleanup(cleanup);
-    } catch (reason) {
-      // This cleanup is invoked after synchronous teardown and reports with late failures.
-      operation.failures.push({
-        asynchronous: true,
-        incomplete: false,
-        state: "rejected",
-        reason,
-      });
+      if (!cleanup) return;
+
+      const order = nextCleanupOrder++;
+
+      try {
+        runCleanup(cleanup);
+      } catch (reason) {
+        operation.failures.push({
+          order,
+          asynchronous: true,
+          incomplete: false,
+          state: "rejected",
+          reason,
+        });
+      }
     } finally {
       operation.pending--;
       finishOwnerRetirement(operation);
