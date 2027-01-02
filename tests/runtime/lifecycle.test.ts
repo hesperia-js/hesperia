@@ -375,6 +375,407 @@ describe("browser component lifetimes", () => {
     expect(() => count.set(3)).toThrow("no longer active");
   });
 
+  test("mixed native writes and effects retain their phases across suspension and disposal", async () => {
+    const target = container();
+    const count = new Signal.State(0);
+    const events: string[] = [];
+    let parent!: Owner;
+    const App = defineComponent((owner) => {
+      parent = owner;
+      const client = createClient(owner);
+      const observe = (name: string) => {
+        client.effect(() => {
+          const value = count.get();
+
+          events.push(`${name} ${value} DOM ${target.textContent}`);
+
+          return () => {
+            events.push(`release ${name} ${value}`);
+          };
+        });
+      };
+
+      observe("first");
+
+      const output = text(owner, () => count.get());
+
+      observe("last");
+
+      return output;
+    });
+    const app = mount(target, App, {});
+
+    await app.settled();
+
+    expect(events).toStrictEqual(["first 0 DOM 0", "last 0 DOM 0"]);
+
+    events.length = 0;
+
+    count.set(1);
+
+    expect(target.textContent).toBe("1");
+
+    parent.suspend();
+
+    count.set(2);
+
+    expect(target.textContent).toBe("1");
+
+    parent.resume();
+
+    expect(target.textContent).toBe("2");
+
+    expect(events).toStrictEqual(["release first 0", "release last 0"]);
+
+    await app.settled();
+
+    expect(events.slice(2)).toStrictEqual(["first 2 DOM 2", "last 2 DOM 2"]);
+
+    events.length = 0;
+
+    count.set(3);
+
+    app.dispose();
+
+    app.dispose();
+
+    count.set(4);
+
+    await app.settled();
+
+    expect(events).toStrictEqual(["release last 2", "release first 2"]);
+
+    expect(target.childNodes.length).toBe(0);
+  });
+
+  test("a batch runs in registration order and defers work created during the pass", async () => {
+    const events: string[] = [];
+    let first!: State<number>;
+    let last!: State<number>;
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+
+      first = client.state(0);
+      last = client.state(0);
+
+      client.effect(() => {
+        const value = first();
+
+        events.push(`first ${value}`);
+
+        if (value) {
+          client.effect(() => {
+            events.push("late");
+          });
+        }
+
+        return () => events.push(`cleanup ${value}`);
+      });
+
+      client.effect(() => {
+        events.push("steady");
+      });
+
+      client.effect(() => {
+        events.push(`last ${last()}`);
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["first 0", "steady", "last 0"]);
+
+      events.length = 0;
+
+      root.publicationChecks.add(() => events.push("check"));
+
+      last.set(1);
+
+      first.set(1);
+
+      await app.settled();
+
+      expect(events).toStrictEqual(["cleanup 0", "first 1", "last 1", "check", "late", "check"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("a scheduler never runs a lone effect on a different root sharing its context", async () => {
+    const events: unknown[] = [];
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => events.push(error) });
+    const other = new Owner(root.context, null, "other");
+
+    try {
+      other.commit();
+
+      createClient(other).effect(() => {
+        events.push("other");
+      });
+
+      await app.settled();
+
+      expect(events).toMatchObject([{ kind: "render-cycle" }]);
+    } finally {
+      other.dispose();
+
+      app.dispose();
+    }
+  });
+
+  test("a lone effect finishes publication checks before a newly invalidated child runs", async () => {
+    const events: string[] = [];
+    let trigger!: State<number>;
+    let downstream!: State<number>;
+    let root!: Owner;
+    const Child = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        events.push(`child:${downstream()}`);
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+
+      trigger = client.state(0);
+      downstream = client.state(0);
+
+      client.effect(() => {
+        const value = trigger();
+
+        events.push(`parent:${value}`);
+
+        if (value) downstream.set(value);
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["child:0", "parent:0"]);
+
+      events.length = 0;
+
+      root.publicationChecks.add(() => events.push("check"));
+
+      trigger.set(1);
+
+      await app.settled();
+
+      expect(events).toStrictEqual(["parent:1", "check", "child:1", "check"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("publication checks added to later siblings and ancestors run in the same pass", async () => {
+    const events: string[] = [];
+    const App = defineComponent((root) => {
+      const first = new Owner(root.context, root, "first");
+      const second = new Owner(root.context, root, "second");
+      const retained = second.publicationChecks;
+
+      first.publicationChecks.add(() => {
+        events.push("first");
+
+        retained.add(() => events.push("second"));
+
+        root.publicationChecks.add(() => events.push("root"));
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["first", "second", "root"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test.each([31, 32, 33])(
+    "%i pending effects keep registration and fault order after reversed notifications",
+    async (size) => {
+      const events: string[] = [];
+      const faults: unknown[] = [];
+      const firstFailure = new Error("first cleanup");
+      const lastFailure = new Error("last effect");
+      const inputs = Array.from({ length: size }, () => new Signal.State(0));
+      let root!: Owner;
+      const App = defineComponent((owner) => {
+        root = owner;
+        const client = createClient(owner);
+
+        for (const [index, input] of inputs.entries()) {
+          client.effect(() => {
+            const value = input.get();
+
+            events.push(index + ":" + value);
+
+            if (index === size - 1 && value === 1) throw lastFailure;
+
+            if (index === 0 && value === 0) {
+              return () => {
+                if (owner.state === "mounted") {
+                  events.push("release first");
+                  throw firstFailure;
+                }
+              };
+            }
+          });
+        }
+
+        return null;
+      });
+      const app = mount(
+        container(),
+        App,
+        {},
+        {
+          onError(error) {
+            faults.push(error);
+            events.push("fault");
+          },
+        },
+      );
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(inputs.map((_, index) => index + ":0"));
+        expect(faults).toHaveLength(0);
+
+        events.length = 0;
+        root.publicationChecks.add(() => events.push("check"));
+
+        for (const input of inputs.slice().reverse()) input.set(1);
+
+        await app.settled();
+
+        expect(events).toStrictEqual([
+          "release first",
+          "fault",
+          ...inputs.slice(1).map((_, index) => index + 1 + ":1"),
+          "fault",
+          "check",
+        ]);
+
+        expect(faults).toHaveLength(2);
+        expect(faults[0]).toBe(firstFailure);
+        expect(faults[1]).toBe(lastFailure);
+      } finally {
+        await app.dispose();
+      }
+    },
+  );
+
+  test("a throwing effect cleanup can retire a notified sibling before its turn", async () => {
+    const events: string[] = [];
+    const faults: unknown[] = [];
+    const cleanupFailure = new Error("left cleanup");
+    const effectFailure = new Error("tail effect");
+    const leftValue = new Signal.State(0);
+    const rightValue = new Signal.State(0);
+    const tailValue = new Signal.State(0);
+    let right!: Owner;
+    const Left = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        const value = leftValue.get();
+
+        events.push("left:" + value);
+
+        return () => {
+          if (value === 0 && owner.state === "mounted") {
+            events.push("release left");
+            right.disposeSync();
+
+            throw cleanupFailure;
+          }
+        };
+      });
+
+      return null;
+    });
+    const Right = defineComponent((owner) => {
+      right = owner;
+      createClient(owner).effect(() => {
+        events.push("right:" + rightValue.get());
+
+        return () => {
+          events.push("release right");
+        };
+      });
+
+      return null;
+    });
+    const Tail = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        const value = tailValue.get();
+
+        events.push("tail:" + value);
+
+        if (value === 1) throw effectFailure;
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => [
+      component(owner, Left, {}),
+      component(owner, Right, {}),
+      component(owner, Tail, {}),
+    ]);
+    const app = mount(
+      container(),
+      App,
+      {},
+      {
+        onError(error) {
+          faults.push(error);
+          events.push("fault");
+        },
+      },
+    );
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(["left:0", "right:0", "tail:0"]);
+      expect(faults).toHaveLength(0);
+
+      events.length = 0;
+      tailValue.set(1);
+      rightValue.set(1);
+      leftValue.set(1);
+
+      await app.settled();
+
+      expect(events).toStrictEqual(["release left", "release right", "fault", "tail:1", "fault"]);
+      expect(right.state).toBe("destroyed");
+      expect(faults).toHaveLength(2);
+      expect(faults[0]).toBe(cleanupFailure);
+      expect(faults[1]).toBe(effectFailure);
+    } finally {
+      await app.dispose();
+    }
+  });
+
   test("descendant effects finish each branch before parents and preserve own registration order", async () => {
     const events: string[] = [];
     const Leaf = defineComponent<{ name: string }>((owner, props) => {
