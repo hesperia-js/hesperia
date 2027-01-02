@@ -430,12 +430,15 @@ test("a second peer with the same name and version cannot own generated imports"
     const sameDirectory = withOwnerPath(join(link, "package.json"));
     const missingDirectory = withOwnerPath(join(root, "missing", "package.json"));
 
-    expect(() => checkGrpcBrowserInputs(sameDirectory, linked)).toThrow(
-      new TypeError(
-        "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
-          "[directory=same issuer=non-package request=codegenv2]",
-      ),
-    );
+    if (process.platform === "win32") checkGrpcBrowserInputs(sameDirectory, linked);
+    else
+      expect(() => checkGrpcBrowserInputs(sameDirectory, linked)).toThrow(
+        new TypeError(
+          "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
+            "[directory=same issuer=non-package request=codegenv2]",
+        ),
+      );
+
     expect(() => checkGrpcBrowserInputs(missingDirectory, linked)).toThrow(
       new TypeError(
         "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
@@ -459,6 +462,98 @@ test("a second peer with the same name and version cannot own generated imports"
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "win32")(
+  "gRPC browser root requests accept the same Windows package directory and reject another copy",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-grpc-browser-root-"));
+
+    try {
+      const inputs = await selectGrpcBrowserInputs(dirname(application), [grpcBrowser()]);
+
+      if (!inputs) throw new Error("Expected the configured gRPC selection");
+
+      const request = "@bufbuild/protobuf";
+      const peer = inputs.manifests.get(request);
+
+      if (!peer) throw new Error("Missing the selected Protobuf peer");
+
+      const modulePath = join(root, "node_modules", request);
+
+      await mkdir(dirname(modulePath), { recursive: true });
+      await symlink(dirname(peer.filename), modulePath, "junction");
+
+      const issuer = join(root, "api.ts");
+      const service = 'export { create } from "@bufbuild/protobuf";';
+      const sources = new Map([[issuer, service]]);
+
+      seedBrowserInputs(sources, inputs.files, "gRPC");
+
+      const resolver = new ModuleResolver(root, sources, "production");
+      const selected = resolver.resolve(issuer, request);
+
+      expect(selected).toMatchObject({
+        kind: "resolved",
+        provenance: { packageName: request, packageSubpath: "." },
+      });
+      checkGrpcBrowserInputs(inputs, resolver);
+
+      const manifest = resolver.capturedManifests.find(
+        (capture) => capture.packageName === request,
+      );
+      const alias = join(modulePath, "package.json");
+
+      if (!manifest) throw new Error("The root request has no captured Protobuf manifest");
+
+      expect(manifest.filename).not.toBe(alias);
+      expect(await realpath(alias)).toBe(await realpath(manifest.filename));
+
+      const manifests = new Map(inputs.manifests);
+
+      manifests.set(request, { ...peer, filename: alias });
+      checkGrpcBrowserInputs({ ...inputs, manifests }, resolver);
+
+      const caseAlias = alias.replace(/^[A-Za-z]/u, (drive) =>
+        drive === drive.toLowerCase() ? drive.toUpperCase() : drive.toLowerCase(),
+      );
+
+      if (caseAlias !== alias) {
+        manifests.set(request, { ...peer, filename: caseAlias });
+        checkGrpcBrowserInputs({ ...inputs, manifests }, resolver);
+      }
+
+      manifests.set(request, { ...peer, filename: alias, source: peer.source + "\n" });
+      expect(() => checkGrpcBrowserInputs({ ...inputs, manifests }, resolver)).toThrow(
+        "Changed gRPC browser package manifest: @bufbuild/protobuf",
+      );
+
+      const distinct = join(root, "nested/node_modules", request);
+
+      await fakeProtobuf(distinct, "2.16.0");
+      await copyFile(peer.filename, join(distinct, "package.json"));
+
+      expect(await realpath(distinct)).not.toBe(await realpath(modulePath));
+      expect(await readFile(join(distinct, "package.json"), "utf8")).toBe(peer.source);
+
+      const nestedIssuer = join(root, "nested", "api.ts");
+      const duplicate = new ModuleResolver(
+        root,
+        new Map([...sources, [nestedIssuer, service]]),
+        "production",
+      );
+
+      expect(duplicate.resolve(issuer, request).kind).toBe("resolved");
+      expect(duplicate.resolve(nestedIssuer, request).kind).toBe("resolved");
+      manifests.set(request, { ...peer, filename: alias });
+      expect(() => checkGrpcBrowserInputs({ ...inputs, manifests }, duplicate)).toThrow(
+        "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
+          "[directory=distinct issuer=non-package request=root]",
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 // Give each issuer a complete graph before its first resolution.
 async function prepareSyntheticBrowser(version: string, split = false) {

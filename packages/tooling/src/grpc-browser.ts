@@ -179,6 +179,28 @@ function physicalDirectoryRelation(expected: string, captured: string): string {
   return "unavailable";
 }
 
+function packagePathKey(filename: string): string {
+  return process.platform === "win32"
+    ? resolve(filename).replaceAll("\\", "/")
+    : sourceKey(filename);
+}
+
+function sameWindowsPackageManifest(expected: string, captured: string): boolean {
+  if (process.platform !== "win32" || physicalDirectoryRelation(expected, captured) !== "same")
+    return false;
+
+  try {
+    const manifest = realpathSync.native(expected);
+
+    return (
+      manifest === realpathSync.native(captured) &&
+      dirname(manifest) === realpathSync.native(dirname(expected))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function duplicateOwnerDiagnostic(
   name: string,
   expected: string,
@@ -186,12 +208,12 @@ function duplicateOwnerDiagnostic(
   resolution: ModuleResolver,
 ): string {
   const directory = physicalDirectoryRelation(expected, manifest);
-  const filename = sourceKey(manifest);
+  const filename = packagePathKey(manifest);
   const edge = resolution.capturedEdges.find(
     (edge) =>
       edge.outcome === "resolved" &&
       edge.provenance.packageManifest !== undefined &&
-      sourceKey(edge.provenance.packageManifest) === filename,
+      packagePathKey(edge.provenance.packageManifest) === filename,
   );
 
   if (!edge) return `directory=${directory} issuer=unobserved request=unobserved`;
@@ -223,14 +245,22 @@ export function checkGrpcBrowserInputs(
 ): void {
   checkBrowserInputs(inputs.files, resolution, "browser", "gRPC");
 
-  const captured = new Map<string, string>();
+  const owners = new Map(
+    [...inputs.manifests].map(([name, selected]) => {
+      const directories = new Set([packagePathKey(dirname(selected.filename))]);
+
+      return [name, { selected, manifests: new Set<string>(), directories }] as const;
+    }),
+  );
 
   for (const manifest of resolution.capturedManifests) {
-    const filename = sourceKey(manifest.filename);
+    const filename = packagePathKey(manifest.filename);
 
-    for (const [name, owner] of inputs.manifests) {
-      if (filename !== sourceKey(owner.filename)) {
-        if (manifest.packageName === name)
+    for (const [name, { selected: owner, manifests, directories }] of owners) {
+      if (filename !== packagePathKey(owner.filename)) {
+        if (manifest.packageName !== name) continue;
+
+        if (!sameWindowsPackageManifest(owner.filename, manifest.filename))
           throw new TypeError(
             "Duplicate gRPC browser package owner: " +
               name +
@@ -238,18 +268,61 @@ export function checkGrpcBrowserInputs(
               duplicateOwnerDiagnostic(name, owner.filename, manifest.filename, resolution) +
               "]",
           );
-
-        continue;
       }
 
       if (manifest.packageName !== name || manifest.source !== owner.source)
         throw new TypeError("Changed gRPC browser package manifest: " + name);
 
-      captured.set(name, filename);
+      manifests.add(filename);
+      directories.add(packagePathKey(dirname(manifest.filename)));
     }
   }
 
-  const packages = [...inputs.manifests.keys()];
+  const withinOwner = (directories: ReadonlySet<string>, filename: string) => {
+    for (const directory of directories) {
+      if (filename.startsWith(directory + "/")) return true;
+
+      if (
+        process.platform === "win32" &&
+        filename.toLowerCase().startsWith(directory.toLowerCase() + "/")
+      ) {
+        try {
+          const physical = packagePathKey(realpathSync.native(filename));
+          const root = packagePathKey(realpathSync.native(directory));
+
+          if (physical.startsWith(root + "/")) return true;
+        } catch {
+          // A case-folded string match alone does not establish containment.
+        }
+      }
+    }
+
+    return false;
+  };
+  const aliasedPins = new Map<string, DependencyInput>();
+  const protobufOwner = owners.get(protobuf);
+
+  if (protobufOwner && protobufOwner.directories.size > 1) {
+    const physicalRoot = packagePathKey(
+      dirname(realpathSync.native(protobufOwner.selected.filename)),
+    );
+
+    for (const input of inputs.files.values()) {
+      const physical = packagePathKey(
+        realpathSync.native(input.physicalFilename ?? input.filename),
+      );
+
+      if (!physical.startsWith(physicalRoot + "/"))
+        throw new TypeError("Invalid gRPC browser dependency");
+
+      const suffix = physical.slice(physicalRoot.length + 1);
+
+      for (const directory of protobufOwner.directories)
+        aliasedPins.set(sourceKey(resolve(directory, suffix)), input);
+    }
+  }
+
+  const packages = [...owners.keys()];
 
   for (const edge of resolution.capturedEdges) {
     const requested = packages.find(
@@ -267,28 +340,26 @@ export function checkGrpcBrowserInputs(
     if (edge.outcome !== "resolved") continue;
 
     const owner = edge.provenance.packageName;
+    const captured = owner && owners.get(owner);
+    const ownerPath = packagePathKey(edge.resolvedFilename);
     const filename = sourceKey(edge.resolvedFilename);
 
     if (
-      owner &&
-      inputs.manifests.has(owner) &&
+      captured &&
       (!edge.provenance.packageManifest ||
-        sourceKey(edge.provenance.packageManifest) !== captured.get(owner) ||
-        !filename.startsWith(sourceKey(dirname(edge.provenance.packageManifest)) + "/"))
+        !captured.manifests.has(packagePathKey(edge.provenance.packageManifest)) ||
+        !withinOwner(captured.directories, ownerPath))
     )
       throw new TypeError("The gRPC browser dependency selected another package: " + owner);
 
-    for (const [name, manifest] of inputs.manifests) {
-      if (
-        filename.includes("/node_modules/" + name + "/") &&
-        !filename.startsWith(sourceKey(dirname(manifest.filename)) + "/")
-      )
+    for (const [name, { directories }] of owners) {
+      if (filename.includes("/node_modules/" + name + "/") && !withinOwner(directories, ownerPath))
         throw new TypeError("The gRPC browser graph contains another package copy: " + name);
     }
 
     if (edge.specifier.startsWith(".")) {
       const requestedFile = sourceKey(resolve(dirname(edge.from), edge.specifier));
-      const pinned = inputs.files.get(requestedFile);
+      const pinned = inputs.files.get(requestedFile) ?? aliasedPins.get(requestedFile);
 
       if (pinned && filename !== sourceKey(pinned.filename))
         throw new TypeError("The gRPC browser dependency request changed target");
