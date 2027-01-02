@@ -16,7 +16,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { threadId } from "node:worker_threads";
@@ -39,6 +39,7 @@ import {
   type CoverageArtifact,
   type CoverageFile,
   type CoveragePopulation,
+  type PreparedCoverageSource,
 } from "./coverage-collector.ts";
 import type {
   EditorCoverageConfig,
@@ -55,6 +56,8 @@ const repoPath = resolve(import.meta.dir, "../..");
 const outputRoot = join(repoPath, ".hesperia", "ec");
 const buildRoot = join(repoPath, ".hesperia", "coverage", "editor-builds");
 const extensionSource = "editors/vscode/src/extension.ts";
+const clientRetirementSource = "editors/vscode/src/client-retirement.ts";
+const extensionSources = [extensionSource, clientRetirementSource] as const;
 const expectedChecks = 19;
 const ownerPackages = ["language-server", "tooling", "compiler", "hosting", "hesperia"] as const;
 const ownerStartReceiptKeys = [
@@ -352,6 +355,36 @@ function build(command: readonly string[], cwd: string): void {
       `Editor capture build failed (exit ${result.status}):\n${result.stdout}\n${result.stderr}`,
     );
   }
+}
+
+function buildInstrumentedExtension(
+  sourceDirectory: string,
+  outfile: string,
+  preparedSources: readonly PreparedCoverageSource[],
+): void {
+  for (const source of preparedSources) {
+    const path = join(sourceDirectory, basename(source.relativePath));
+
+    if (!existsSync(path)) {
+      throw new Error(`Missing staged Extension Host source: ${source.relativePath}`);
+    }
+
+    if (readFileSync(path, "utf8") !== source.instrumentedCode) {
+      throw new Error(`Staged Extension Host source differs: ${source.relativePath}`);
+    }
+  }
+
+  build(
+    [
+      "build",
+      join(sourceDirectory, basename(extensionSource)),
+      "--target=node",
+      "--format=cjs",
+      "--external=vscode",
+      `--outfile=${outfile}`,
+    ],
+    repoPath,
+  );
 }
 
 function writeFragment(
@@ -4305,10 +4338,7 @@ function sourceCoverage(
   return entry && typeof entry === "object" ? (entry as CoverageFile) : undefined;
 }
 
-function supportArtifactSourcesMatch(
-  artifact: CoverageArtifact,
-  sources: readonly string[],
-): boolean {
+function artifactSourcesMatch(artifact: CoverageArtifact, sources: readonly string[]): boolean {
   const actual = Object.keys(artifact.coverage).map(canonicalPath).sort();
   const expected = sources
     .map((source) => canonicalPath(resolve(repoPath, source.replaceAll("/", sep))))
@@ -4650,10 +4680,13 @@ function validateCapturedOwnerEvidence(context: CapturedRunContext, outputDirect
 
   const hostHits = host.raw.coverage as Record<string, CoverageFile>;
   const serverHits = server.raw.coverage as Record<string, CoverageFile>;
-  const extensionCoverage = sourceCoverage(hostHits, extensionSource);
 
-  if (!extensionCoverage || !hasHits(extensionCoverage)) {
-    throw new Error("Actual Extension Host capture contains no authored extension.ts hits");
+  for (const source of extensionSources) {
+    const coverage = sourceCoverage(hostHits, source);
+
+    if (!coverage || !Object.values(coverage.f).some((count) => count > 0)) {
+      throw new Error(`No authored Extension Host function hits: ${source}`);
+    }
   }
 
   for (const source of [
@@ -4929,6 +4962,20 @@ async function validateCapturedRun(
     throw new Error("Editor coverage artifacts are missing or duplicated by owner");
   }
 
+  const hostSeed = artifactsByKey.get(`seed:${hostCoverageOwnerId}`)!;
+  const hostHits = artifactsByKey.get(`hits:${hostCoverageOwnerId}`)!;
+
+  if (!artifactSourcesMatch(hostSeed, extensionSources)) {
+    throw new Error("Extension Host seed does not match its authored sources");
+  }
+
+  if (
+    !artifactSourcesMatch(hostHits, extensionSources) ||
+    JSON.stringify(hostHits.coverage) !== JSON.stringify(evidence.hostHits)
+  ) {
+    throw new Error("Extension Host hit fragment does not match the original authored capture");
+  }
+
   const seeds = expectedArtifacts
     .filter((expected) => expected.kind === "seed")
     .map((expected) => artifactsByKey.get(`${expected.kind}:${expected.ownerId}`)!);
@@ -4962,8 +5009,8 @@ async function validateCapturedRun(
         !profile ||
         !seed ||
         (requireHit && !hit) ||
-        !supportArtifactSourcesMatch(seed, profile.sources) ||
-        (hit !== undefined && !supportArtifactSourcesMatch(hit, profile.sources)) ||
+        !artifactSourcesMatch(seed, profile.sources) ||
+        (hit !== undefined && !artifactSourcesMatch(hit, profile.sources)) ||
         (requireHit &&
           profile.requiredHitSources.some((source) => {
             const file = hit && sourceCoverage(hit.coverage, source);
@@ -5059,7 +5106,7 @@ function createDriverControlPreview(context: CapturedRunContext): CoverageArtifa
     coverage,
   });
 
-  if (!supportArtifactSourcesMatch(artifact, profile.sources)) {
+  if (!artifactSourcesMatch(artifact, profile.sources)) {
     throw new Error("Editor driver preview has an incomplete source allowlist");
   }
 
@@ -5077,6 +5124,7 @@ function createDriverControlPreview(context: CapturedRunContext): CoverageArtifa
 async function verifyArtifactRejections(
   context: CapturedRunContext,
   outputDirectory: string,
+  preparedExtensionSources: readonly PreparedCoverageSource[],
   driverPreview?: CoverageArtifact,
 ) {
   const controlRoot = join(repoPath, ".hesperia", "coverage", "editor-controls", context.runId);
@@ -5127,12 +5175,114 @@ async function verifyArtifactRejections(
 
   if (!selected) throw new Error("Validated capture has no canonical fragment for controls");
 
+  const stagingResults = preparedExtensionSources.map((omitted) => {
+    const directory = join(controlRoot, `omit-staged-${basename(omitted.relativePath, ".ts")}`);
+    const outfile = join(directory, "extension.cjs");
+
+    mkdirSync(directory);
+
+    for (const source of preparedExtensionSources) {
+      if (source === omitted) continue;
+
+      writeFileSync(join(directory, basename(source.relativePath)), source.instrumentedCode, {
+        flag: "wx",
+      });
+    }
+
+    let rejection: string | undefined;
+
+    try {
+      buildInstrumentedExtension(directory, outfile, preparedExtensionSources);
+    } catch (error) {
+      rejection = error instanceof Error ? error.message : String(error);
+    }
+
+    if (
+      rejection !== `Missing staged Extension Host source: ${omitted.relativePath}` ||
+      existsSync(outfile)
+    ) {
+      throw new Error(`Editor staging control did not reject omission of ${omitted.relativePath}`);
+    }
+
+    return { source: omitted.relativePath, directory, rejection, bundleAbsent: true };
+  });
+
+  const hostSeedOwner: ExpectedEditorArtifact = {
+    kind: "seed",
+    ownerId: "host",
+    contextId: "seed",
+    populationIncluded: false,
+  };
+  const seedName = originals.find((name) => name.startsWith(`${context.runId}-host-seed-`));
+
+  if (!seedName) throw new Error("Validated capture has no Extension Host seed for controls");
+
   const cases: {
     name: string;
     sourceDirectory?: string;
     mutate: (directory: string) => void;
     rejection: (message: string) => boolean;
-  }[] = [];
+  }[] = [
+    {
+      name: "omit-client-retirement-host-seed",
+      mutate: (directory) => {
+        const path = join(directory, seedName);
+        const artifact = validateEditorArtifact(
+          readJson(path),
+          hostSeedOwner,
+          context.runId,
+          context.population,
+        );
+        const helper = sourceCoverage(artifact.coverage, clientRetirementSource);
+
+        if (!helper) throw new Error("Extension Host control seed has no retirement source");
+
+        delete artifact.coverage[helper.path];
+        const omitted = createCoverageArtifact({
+          ...artifact,
+          repoPath,
+          sourcePopulation: context.population,
+        });
+
+        writeFileSync(path, JSON.stringify(omitted));
+      },
+      rejection: (message) => message === "Extension Host seed does not match its authored sources",
+    },
+  ];
+
+  for (const mode of ["omit", "zero"] as const) {
+    cases.push({
+      name: `${mode}-client-retirement-host-hits`,
+      mutate: (directory) => {
+        const path = join(directory, "extension-host-coverage.json");
+        const raw = readJson(path);
+
+        if (!isRecord(raw) || !isRecord(raw.coverage)) {
+          throw new Error("Validated Extension Host raw coverage is malformed");
+        }
+
+        const helper = sourceCoverage(raw.coverage, clientRetirementSource);
+
+        if (!helper || !hasHits(helper)) {
+          throw new Error("Validated Extension Host raw coverage has no client retirement hits");
+        }
+
+        if (mode === "omit") {
+          delete raw.coverage[helper.path];
+        } else {
+          helper.s = Object.fromEntries(Object.keys(helper.s).map((key) => [key, 0]));
+          helper.f = Object.fromEntries(Object.keys(helper.f).map((key) => [key, 0]));
+          helper.b = Object.fromEntries(
+            Object.entries(helper.b).map(([key, counts]) => [key, counts.map(() => 0)]),
+          );
+        }
+
+        writeFileSync(path, JSON.stringify(raw));
+      },
+      rejection: (message) =>
+        message === `No authored Extension Host function hits: ${clientRetirementSource}`,
+    });
+  }
 
   if (process.platform === "linux") {
     const nativePath = join(baselineDirectory, "native-process-observation.json");
@@ -5864,6 +6014,7 @@ async function verifyArtifactRejections(
       evidenceOrigin: "post-validation-copy-of-current-genuine-capture",
       baselineDirectory,
       originalOutputDirectory: outputDirectory,
+      stagingResults,
       results,
     }),
   );
@@ -5873,7 +6024,7 @@ async function verifyArtifactRejections(
       status: "artifact-controls-passed",
       runId: context.runId,
       controlRoot,
-      cases: results.length,
+      cases: results.length + stagingResults.length,
     }),
   );
 }
@@ -7274,8 +7425,22 @@ async function main(): Promise<void> {
       sources: sourcePaths,
       packages: ownerPackages,
     });
-    const preparedExtension = await prepareCoverageSource(extensionSource, repoPath);
+    const preparedExtensionSources = await Promise.all(
+      extensionSources.map((source) => prepareCoverageSource(source, repoPath)),
+    );
     const population = graph.sourcePopulation;
+    const hostSeed: Record<string, CoverageFile> = {};
+
+    for (const source of preparedExtensionSources) {
+      const canonical = graph.canonicalSeedCoverage[source.path];
+
+      if (JSON.stringify(source.seed) !== JSON.stringify(canonical)) {
+        throw new Error(`Extension Host seed differs from canonical: ${source.relativePath}`);
+      }
+
+      hostSeed[source.path] = source.seed;
+    }
+
     const hostCoverageOwnerId = "host";
     const serverCoverageOwnerId = "ls";
     const driverSupportProfile = coverageOwnerProfile("driver");
@@ -7317,9 +7482,6 @@ async function main(): Promise<void> {
 
     writeFragment(outputDirectory, canonicalSeed, population);
 
-    const hostSeed: Record<string, CoverageFile> = {
-      [preparedExtension.path]: preparedExtension.seed,
-    };
     const hostSeedArtifact = createCoverageArtifact({
       repoPath,
       kind: "seed",
@@ -7407,20 +7569,16 @@ async function main(): Promise<void> {
       join(extensionRoot, "syntaxes", "hesperia.tmLanguage.json"),
     );
 
-    const instrumentedExtensionPath = join(sourceDirectory, "extension.ts");
+    for (const source of preparedExtensionSources) {
+      writeFileSync(join(sourceDirectory, basename(source.relativePath)), source.instrumentedCode, {
+        flag: "wx",
+      });
+    }
 
-    writeFileSync(instrumentedExtensionPath, preparedExtension.instrumentedCode);
-
-    build(
-      [
-        "build",
-        instrumentedExtensionPath,
-        "--target=node",
-        "--format=cjs",
-        "--external=vscode",
-        `--outfile=${join(distDirectory, "extension.cjs")}`,
-      ],
-      repoPath,
+    buildInstrumentedExtension(
+      sourceDirectory,
+      join(distDirectory, "extension.cjs"),
+      preparedExtensionSources,
     );
 
     build(
@@ -7617,7 +7775,12 @@ async function main(): Promise<void> {
       if (artifactVerification) {
         const driverPreview = createDriverControlPreview(context);
 
-        await verifyArtifactRejections(context, outputDirectory, driverPreview);
+        await verifyArtifactRejections(
+          context,
+          outputDirectory,
+          preparedExtensionSources,
+          driverPreview,
+        );
 
         artifactControlsVerified = true;
       }
@@ -7701,7 +7864,7 @@ async function main(): Promise<void> {
     if (artifactVerification && !artifactControlsVerified) {
       await validateCapturedRun(context, outputDirectory);
 
-      await verifyArtifactRejections(context, outputDirectory);
+      await verifyArtifactRejections(context, outputDirectory, preparedExtensionSources);
     }
 
     const { reportValue, host, server, native, merged, lcovPath } = await admitCapturedRun(
