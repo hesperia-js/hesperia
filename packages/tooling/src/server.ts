@@ -637,7 +637,11 @@ async function sameDevelopmentBuildSourceCapture(
 // Only the owned Golden child runs this development entry against this fixture.
 interface GoldenStartupTrace {
   count: number;
+  boundaries: number;
+  retirements: number;
+  startedAt: number;
   admitted: boolean;
+  isClosing?: () => boolean;
 }
 
 function goldenStartupTrace(root: string): GoldenStartupTrace | undefined {
@@ -663,20 +667,34 @@ function goldenStartupTrace(root: string): GoldenStartupTrace | undefined {
   )
     return undefined;
 
-  return { count: 0, admitted: false };
+  return { count: 0, boundaries: 0, retirements: 0, startedAt: performance.now(), admitted: false };
 }
 
 function traceGoldenWorker(
   startup: GoldenStartupTrace | undefined,
   attempt: number,
-  phase: "initial" | "watch" | "browser-budget" | "unproved-fallback" | "unmatched",
+  phase: string,
+  detail?: Readonly<Record<string, unknown>>,
+  lane: "startup" | "boundary" | "retirement" = "startup",
 ): void {
-  // Reserve the child's other twelve records for startup and retirement.
-  if (!startup || startup.admitted || startup.count >= 4) return;
+  if (!startup || (startup.admitted && lane !== "retirement")) return;
+
+  if (lane === "startup" && startup.count - startup.boundaries - startup.retirements >= 4) return;
+  if (lane === "boundary" && startup.boundaries >= 2) return;
+  // Keep two retirement records available for listener close.
+  if (lane === "retirement" && startup.retirements >= (detail?.closing === true ? 4 : 2)) return;
 
   try {
-    startup.count++;
-    const record = { pid: process.pid, sequence: startup.count, attempt, phase };
+    if (lane === "boundary") startup.boundaries++;
+    if (lane === "retirement") startup.retirements++;
+    const record = {
+      pid: process.pid,
+      sequence: ++startup.count,
+      elapsedMs: Math.round(performance.now() - startup.startedAt),
+      attempt,
+      phase,
+      ...detail,
+    };
 
     writeSync(2, "[hesperia-golden-development-worker] " + JSON.stringify(record) + "\n");
   } catch {
@@ -935,7 +953,7 @@ async function prepareDevelopmentRevision(
   if (existsSync(join(root, "hesperia.config.ts"))) {
     const worker = await import("./project-worker-client.ts");
     let result: Awaited<ReturnType<typeof worker.runDevelopmentProjectWorker>>;
-    const attempt = startup && !startup.admitted ? (usedAssetAttemptIds?.size ?? 0) : 0;
+    const attempt = startup ? (usedAssetAttemptIds?.size ?? 0) : 0;
     let prepared: DevelopmentBrowserPreparedInput | undefined;
 
     if (startup) traceGoldenWorker(startup, attempt, signal ? "watch" : "initial");
@@ -957,6 +975,32 @@ async function prepareDevelopmentRevision(
               }
 
               return prepareManagedBrowser(input, signal);
+            }
+          : undefined,
+        undefined,
+        undefined,
+        startup
+          ? (event) => {
+              const { phase, ...observation } = event;
+              const closing = startup.isClosing?.() === true;
+
+              if (event.phase === "worker-stop" || event.phase === "worker-joined") {
+                if (
+                  closing ||
+                  event.phase === "worker-stop" ||
+                  event.stop !== null ||
+                  event.exitCode !== 0
+                )
+                  traceGoldenWorker(
+                    startup,
+                    attempt,
+                    phase,
+                    { ...observation, scheduler: signal ? "watch" : "initial", closing },
+                    "retirement",
+                  );
+              } else if (!signal) {
+                traceGoldenWorker(startup, attempt, phase, observation, "boundary");
+              }
             }
           : undefined,
       );
@@ -1068,10 +1112,14 @@ async function prepareDevelopmentRevision(
             prepared === managedBrowserHostStages.get(result.build)?.input &&
             prepared.signal === budgetSignal;
 
-          traceGoldenWorker(startup, attempt, matched ? "unproved-fallback" : "unmatched");
+          traceGoldenWorker(startup, attempt, matched ? "unproved-fallback" : "unmatched", {
+            reasons: matched ? managedBrowserReceipt.legacyResult.reasons.slice(0, 11) : undefined,
+          });
         }
 
         const ordinaryBuild = await worker.buildInProjectProcess(root, true, budgetSignal);
+
+        if (startup) traceGoldenWorker(startup, attempt, "fallback-returned");
 
         managedBrowserFinalization.budget.signal.throwIfAborted();
 
@@ -2408,6 +2456,9 @@ export async function devProject(
     managedBrowserMainReceipts.get(build),
   );
   let closed = false;
+
+  if (startup) startup.isClosing = () => closed;
+
   let pending = false;
   let building: Promise<void> | undefined;
   let buildAbort: AbortController | undefined;

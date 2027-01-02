@@ -13,10 +13,12 @@ const { devProject }: typeof import("../../packages/tooling/dist/server.js") = a
   new URL("server.js", development).href
 );
 const mode = process.argv[2];
-const watched = mode === "watch-cancel" || mode === "malformed";
+const heldWatchFrame = mode === "watch-frame-cancel" || mode === "watch-frame-disconnect";
+const watched = heldWatchFrame || mode === "watch-cancel" || mode === "malformed";
 const complete = mode === "complete" || mode === "chunk-complete" || mode === "seal-complete";
 const chunkCase = mode?.startsWith("chunk-") === true;
 const sealCase = mode?.startsWith("seal-") === true;
+let firstBodyHeader: { requestId: unknown; frameId: unknown } | undefined;
 let sealObserved = false;
 let heldSeal: Bun.Subprocess | undefined;
 
@@ -38,6 +40,67 @@ const requestId = randomUUID();
 const controller = new AbortController();
 const reason = new Error("Owner retired before the first body");
 const events: string[] = [];
+
+type LifecycleObserver = NonNullable<Parameters<typeof client.runDevelopmentProjectWorker>[8]>;
+type CancellationObserver = NonNullable<Parameters<typeof client.runDevelopmentProjectWorker>[9]>;
+
+const cancellation: { afterEvents: number; event: Parameters<CancellationObserver>[0] }[] = [];
+const lifecycle: { afterEvents: number; event: Parameters<LifecycleObserver>[0] }[] = [];
+let pendingBoundary:
+  | { kind: "chunk" | "seal" | "browser-prepared"; afterEvents: number }
+  | undefined;
+let workerFailure: unknown;
+const observeLifecycle: LifecycleObserver | undefined =
+  mode === "seal-cancel" || mode === "chunk-cancel" || mode === "browser-preparation-cancel"
+    ? (event) => {
+        if (lifecycle.length < 4) lifecycle.push({ afterEvents: events.length, event });
+      }
+    : undefined;
+const observeCancellation: CancellationObserver | undefined =
+  observeLifecycle &&
+  ((event) => {
+    if (cancellation.length < 2) cancellation.push({ afterEvents: events.length, event });
+  });
+
+function failureKind(error: unknown): string {
+  if (error === reason) return "owner-reason";
+  if (error === undefined) return "absent";
+  if (!(error instanceof Error)) return "non-error";
+
+  switch (error.message) {
+    case "development IPC body chunk must be a record":
+      return "missing-body-chunk";
+    case "development IPC metadata seal must be a record":
+      return "missing-metadata-seal";
+    case "Development project worker cancellation and operation failed":
+      return "cancellation-and-operation";
+    case "Development project worker cancellation and retirement failed":
+      return "cancellation-and-retirement";
+    case "Development SSR operation and worker retirement failed":
+      return "operation-and-retirement";
+    case "Development worker IPC channel is closed":
+      return "ipc-closed";
+  }
+
+  if (/^Development project worker exited -?\d+ after cancellation$/u.test(error.message))
+    return "nonzero-exit-after-cancellation";
+
+  return error instanceof TypeError ? "other-type-error" : "other-error";
+}
+
+function summarizeFailure(error: unknown, depth = 0): object {
+  const kind = failureKind(error);
+
+  if (!(error instanceof AggregateError) || depth === 2) return { kind };
+
+  return {
+    kind,
+    causeIsOwner: error.cause === reason,
+    causeKind: failureKind(error.cause),
+    errorCount: error.errors.length,
+    errors: error.errors.slice(0, 3).map((item: unknown) => summarizeFailure(item, depth + 1)),
+  };
+}
 const spawn = Bun.spawn;
 let worker: Bun.Subprocess | undefined;
 let held = false;
@@ -59,8 +122,14 @@ function interruptChunk() {
 
   if (mode === "chunk-disconnect") {
     sender.disconnect();
-  } else if (mode === "chunk-wrong") {
-    ipc({ ...message, requestId: String(message.requestId) + "-wrong" }, sender);
+  } else if (mode === "chunk-wrong" || mode === "chunk-invalid-request") {
+    const foreignRequestId =
+      requestId !== "00000000-0000-4000-8000-000000000000"
+        ? "00000000-0000-4000-8000-000000000000"
+        : "00000000-0000-4000-8000-000000000001";
+    const wrongRequestId = mode === "chunk-wrong" ? foreignRequestId : requestId + "-wrong";
+
+    ipc({ ...message, requestId: wrongRequestId }, sender);
     events.push("wrong-chunk");
   } else {
     assert.equal(mode, "chunk-cancel");
@@ -106,15 +175,33 @@ function interceptSpawn(...args: unknown[]) {
         if (!complete) assert.equal(message.requestId, requestId);
 
         assert.equal(message.frameId, watched ? 1 : 0);
+
+        if (heldWatchFrame) {
+          assert.deepEqual(events, ["watch"]);
+          assert.equal(sender.exitCode, null);
+          assert.equal(sender.signalCode, null);
+          assert.equal(sender.killed, false);
+          events.push("frame-held");
+          held = true;
+
+          if (mode === "watch-frame-disconnect") sender.disconnect();
+          else abortOwner();
+
+          return;
+        }
+
         ipc(message, sender);
         events.push("header");
         return;
       }
 
       if (sealCase && message.kind === "development-worker-wire-metadata-seal-v1") {
+        if (complete && events.includes("seal")) return ipc(message, sender);
+
         assert.equal(sender, worker);
-        if (!complete) assert.equal(message.requestId, requestId);
-        assert.equal(message.frameId, 0);
+        assert.ok(firstBodyHeader);
+        assert.equal(message.requestId, firstBodyHeader.requestId);
+        assert.equal(message.frameId, firstBodyHeader.frameId);
         assert.equal(sender.exitCode, null);
         assert.equal(sender.signalCode, null);
         events.push("seal");
@@ -169,6 +256,8 @@ function interceptSpawn(...args: unknown[]) {
       assert.equal(controller.signal.aborted, false);
       events.push("body");
 
+      if (sealCase) firstBodyHeader = { requestId: message.requestId, frameId: message.frameId };
+
       if (complete || chunkCase || sealCase || browserCase) return ipc(message, sender);
 
       // Hold the body and any already-buffered chunks. The worker needs an ACK to advance.
@@ -197,6 +286,7 @@ function interceptSpawn(...args: unknown[]) {
 
       if (
         mode === "disconnect" ||
+        mode === "watch-frame-disconnect" ||
         mode === "chunk-disconnect" ||
         mode === "seal-disconnect" ||
         mode === "browser-peer-disconnect"
@@ -271,6 +361,9 @@ async function checkTransfer() {
         assert.ok(events.includes("body"));
         assert.equal(pendingObserved, false);
         pendingObserved = true;
+
+        if (observeLifecycle) pendingBoundary = { kind: "chunk", afterEvents: events.length };
+
         interruptChunk();
       },
       (read) => {
@@ -279,13 +372,20 @@ async function checkTransfer() {
         assert.ok(events.includes("body"));
         assert.equal(sealObserved, false);
         sealObserved = true;
+
+        if (observeLifecycle) pendingBoundary = { kind: "seal", afterEvents: events.length };
+
         interruptSeal();
       },
+      observeLifecycle,
+      observeCancellation,
     )
     .then(
       () => undefined,
       (error: unknown) => error,
     );
+
+  if (observeLifecycle) workerFailure = failure;
 
   if (mode === "seal-cancel" || mode === "seal-disconnect") {
     assert.equal(sealObserved, true);
@@ -330,13 +430,15 @@ async function checkTransfer() {
     return;
   }
 
-  if (mode === "chunk-wrong") {
+  if (mode === "chunk-wrong" || mode === "chunk-invalid-request") {
     assert.deepEqual(events, ["header", "body", "chunk", "wrong-chunk", "disconnect"]);
     assert.equal(controller.signal.aborted, false);
     assert.ok(failure instanceof TypeError);
     assert.equal(
       failure.message,
-      "Development IPC body chunk crossed its sealed row or exceeded its bound",
+      mode === "chunk-wrong"
+        ? "Development worker IPC message crossed its retained request identity"
+        : "Development worker IPC message has an invalid request identity",
     );
     return;
   }
@@ -350,6 +452,24 @@ async function checkTransfer() {
   }
 
   assert.equal(controller.signal.reason, reason);
+
+  if (heldWatchFrame) {
+    if (mode === "watch-frame-cancel") {
+      assert.deepEqual(events, ["watch", "frame-held", "abort", "disconnect"]);
+      assert.equal(failure, reason);
+    } else {
+      assert.deepEqual(events, ["watch", "frame-held", "disconnect", "abort"]);
+      assert.ok(failure instanceof AggregateError);
+      assert.equal(failure.errors[0], reason);
+      assert.ok(failure.errors[1] instanceof Error);
+      assert.equal(
+        failure.errors[1].message,
+        "Development project worker returned no framed result",
+      );
+    }
+
+    return;
+  }
 
   if (mode === "cancel" || mode === "watch-cancel") {
     assert.deepEqual(events, [
@@ -406,6 +526,10 @@ async function checkBrowserPreparationCancel() {
           assert.equal(prepared, false);
           prepared = true;
           events.push("browser-prepared");
+
+          if (observeLifecycle)
+            pendingBoundary = { kind: "browser-prepared", afterEvents: events.length };
+
           const waiting = new Promise<never>((_resolve, reject) => {
             const onAbort = () => reject(reason);
 
@@ -421,11 +545,17 @@ async function checkBrowserPreparationCancel() {
 
           return waiting;
         },
+        undefined,
+        undefined,
+        observeLifecycle,
+        observeCancellation,
       )
       .then(
         () => undefined,
         (error: unknown) => error,
       );
+
+    if (observeLifecycle) workerFailure = failure;
 
     assert.equal(prepared, true);
 
@@ -554,7 +684,7 @@ async function checkMalformedSeal() {
   assert.equal(messages.length, 1);
 }
 
-async function checkNullChunk() {
+async function checkMalformedChunk() {
   // The IPC queue may reject null before the frame decoder receives it.
   const sha256 = "0".repeat(64);
   const messages: unknown[] = [
@@ -575,7 +705,16 @@ async function checkNullChunk() {
       byteLength: 1,
       sha256,
     },
-    null,
+    mode === "chunk-null"
+      ? null
+      : {
+          kind: "development-worker-wire-body-chunk-v1",
+          requestId,
+          frameId: 0,
+          bodyId: 1,
+          sequence: 0,
+          bytes: new Uint8Array([1]),
+        },
   ];
   const sent: unknown[] = [];
 
@@ -591,7 +730,13 @@ async function checkNullChunk() {
       undefined,
       "worker",
     ),
-    { name: "TypeError", message: "development IPC body chunk must be a record" },
+    {
+      name: "TypeError",
+      message:
+        mode === "chunk-null"
+          ? "development IPC body chunk must be a record"
+          : "Development IPC body chunk crossed its sealed row or exceeded its bound",
+    },
   );
   assert.equal(messages.length, 0);
   assert.equal(sent.length, 0);
@@ -631,6 +776,7 @@ async function checkWorker() {
   assert.equal(
     events.at(-1),
     mode === "disconnect" ||
+      mode === "watch-frame-disconnect" ||
       mode === "chunk-disconnect" ||
       mode === "seal-disconnect" ||
       mode === "browser-peer-disconnect"
@@ -642,6 +788,7 @@ async function checkWorker() {
   if (
     mode === "cancel" ||
     mode === "watch-cancel" ||
+    heldWatchFrame ||
     mode === "disconnect" ||
     mode === "chunk-cancel" ||
     mode === "chunk-disconnect" ||
@@ -661,8 +808,36 @@ try {
     mode === "seal-digest"
   )
     await checkMalformedSeal();
-  else if (mode === "chunk-null") await checkNullChunk();
+  else if (mode === "chunk-null" || mode === "chunk-row") await checkMalformedChunk();
   else await checkWorker();
+} catch (error) {
+  if (observeLifecycle) {
+    try {
+      console.error(
+        "Development frame cancellation evidence " +
+          JSON.stringify({
+            mode,
+            events: events.slice(0, 16),
+            pendingBoundary,
+            lifecycle,
+            cancellation,
+            child: worker
+              ? {
+                  pid: worker.pid,
+                  killed: worker.killed,
+                  exitCode: worker.exitCode,
+                  signal: worker.signalCode,
+                }
+              : null,
+            workerFailure: summarizeFailure(workerFailure),
+          }),
+      );
+    } catch {
+      // Diagnostics cannot replace the fixture failure.
+    }
+  }
+
+  throw error;
 } finally {
   Object.assign(Bun, { spawn });
   controller.abort(reason);

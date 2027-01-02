@@ -72,16 +72,16 @@ test("a declaration temporary collision preserves the existing file", async () =
   await writeFile(temporary, foreign);
 
   const script = String.raw`
-const [uuid] = args;
+const [uuid, path] = args;
 const writeProjectTypes = await loadEmittedWriter(
   'import { randomUUID } from "node:crypto";',
   'const { randomUUID } = globalThis[Symbol.for("hesperia.emitted-declaration-writer-probe")];',
   { randomUUID: () => uuid },
 );
-await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST" });
+await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST", path });
 `;
 
-  await runEmittedWriterProbe(root, script, [uuid], "Declaration collision");
+  await runEmittedWriterProbe(root, script, [uuid, temporary], "Declaration collision");
 
   expect(await readFile(temporary, "utf8")).toBe(foreign);
   expect(await readdir(root)).not.toContain("hesperia.d.ts");
@@ -89,38 +89,39 @@ await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST" });
 
 const emittedWriterPrelude = String.raw`
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const [modulePath, root, ...args] = process.argv.slice(2);
 
+function replaceOnce(source, original, replacement) {
+  assert.equal(source.split(original).length, 2, "An emitted writer import changed");
+  return source.replace(original, replacement);
+}
+
 async function loadEmittedWriter(originalImport, probeImport, hooks) {
-  const expected = resolve(modulePath);
+  const emitted = resolve(modulePath);
+  const original = await readFile(emitted, "utf8");
+  let source = replaceOnce(original, originalImport, probeImport);
+
+  // Resolve the real dependencies from the original module's directory, before relocation.
+  for (const specifier of ["@hesperia/compiler/tooling", "./public-values.js", "./utils.js"]) {
+    const dependency = Bun.resolveSync(specifier, dirname(emitted));
+    assert.ok(isAbsolute(dependency), "An emitted dependency resolved outside the file loader");
+    source = replaceOnce(
+      source,
+      "from " + JSON.stringify(specifier) + ";",
+      "from " + JSON.stringify(pathToFileURL(dependency).href) + ";",
+    );
+  }
+
+  const copy = resolve(root, "writer-under-test.mjs");
+  await writeFile(copy, source, { flag: "wx" });
   const key = Symbol.for("hesperia.emitted-declaration-writer-probe");
-  let loaded = false;
-
-  Bun.plugin({
-    name: "hesperia-emitted-declaration-writer-probe",
-    setup(builder) {
-      builder.onLoad({ filter: /(?:^|[\\/])page-types\.js$/u }, ({ path }) => {
-        const filename = resolve(path.startsWith("file:") ? fileURLToPath(path) : path);
-        if (filename !== expected) return;
-
-        assert.equal(loaded, false, "The writer probe loaded twice");
-        const source = readFileSync(filename, "utf8");
-        assert.equal(source.split(originalImport).length, 2, "The emitted import changed");
-        assert.ok(!source.includes(probeImport));
-        loaded = true;
-        return { contents: source.replace(originalImport, probeImport), loader: "js" };
-      });
-    },
-  });
-
   globalThis[key] = hooks;
   try {
-    const { writeProjectTypes } = await import(pathToFileURL(expected).href);
-    assert.ok(loaded, "The exact emitted writer did not use its probe");
+    const { writeProjectTypes } = await import(pathToFileURL(copy).href);
     return writeProjectTypes;
   } finally {
     delete globalThis[key];

@@ -56,7 +56,7 @@ import type { ProjectLintEngine } from "./configuration.ts";
 import type { PluginCaptureUseV1 } from "./plugin-pipeline.ts";
 import { digestPluginCapture } from "./plugin-capture-digest.ts";
 import type { PluginWatch } from "./plugins.ts";
-import { createProjectWorkerLauncher } from "./cli-startup.ts";
+import { createProjectWorkerLauncher, type DevelopmentProjectWorkerIpcV1 } from "./cli-startup.ts";
 
 const PREFIX = "HESPERIA_PROJECT_WORKER:";
 const DEVELOPMENT_IPC_CONTROL_LIMIT = 64 * 1024;
@@ -5704,6 +5704,52 @@ export function takeDevelopmentProjectWorkerLease(
   return lease;
 }
 
+type DevelopmentWorkerStop = "controller" | "operation" | "finalization-deadline" | "ipc-failure";
+
+type DevelopmentWorkerObservation =
+  | { readonly phase: "worker-spawn" | "worker-prepared-frame"; readonly workerPid: number }
+  | {
+      readonly phase: "worker-stop";
+      readonly workerPid: number;
+      readonly stop: DevelopmentWorkerStop;
+    }
+  | {
+      readonly phase: "worker-joined";
+      readonly workerPid: number;
+      readonly stop: DevelopmentWorkerStop | null;
+      readonly exitCode: number | null;
+      readonly signal: "SIGTERM" | "other" | null;
+      readonly ownerKillRequested: boolean;
+      readonly stdout: "fulfilled" | "rejected";
+      readonly stderr: "fulfilled" | "rejected";
+      readonly ipcDisconnected: boolean;
+    };
+
+type DevelopmentWorkerCancellationObservation =
+  | {
+      readonly phase: "kill";
+      readonly ownerAbort: boolean;
+      readonly ipcOpenBeforeTransportAbort: boolean | undefined;
+      readonly ipcOpenAtKill: boolean;
+      readonly childExitedAtKill: boolean;
+      readonly statusPublishedAtKill: boolean;
+      readonly killedBeforeKill: boolean;
+      readonly canAttributeKill: boolean;
+      readonly receivePending: boolean;
+      readonly capturedRead: boolean;
+      readonly killedAfterKill: boolean;
+      readonly ownerKillRequested: boolean;
+    }
+  | {
+      readonly phase: "missing-read";
+      readonly kind: "body-chunk" | "metadata-seal";
+      readonly requestMatches: boolean;
+      readonly frameMatches: boolean;
+      readonly sameRead: boolean;
+      readonly signalAborted: boolean;
+      readonly frameState: ReturnType<DevelopmentProjectWorkerIpcV1["frameStateAfter"]>;
+    };
+
 export async function runDevelopmentProjectWorker(
   root: string,
   requestId: string,
@@ -5721,6 +5767,8 @@ export async function runDevelopmentProjectWorker(
   ) => Promise<DevelopmentBrowserPreparedOutputV1>,
   onBodyChunkPending?: DevelopmentWorkerBodyChunkObserver,
   onMetadataSealPending?: DevelopmentWorkerMetadataSealObserver,
+  observeLifecycle?: (event: DevelopmentWorkerObservation) => void,
+  observeCancellation?: (event: DevelopmentWorkerCancellationObservation) => void,
 ): Promise<DevelopmentProjectWorkerResultV1> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(requestId))
     throw new TypeError("Development project worker requires its exact request identity");
@@ -5733,9 +5781,39 @@ export async function runDevelopmentProjectWorker(
   const spool = await createDevelopmentWorkerSpool();
   const bodyTable = createDevelopmentWorkerIpcBodyTable();
   let launched: Awaited<ReturnType<typeof launcher.spawnDevelopment>>;
+  const observe =
+    observeLifecycle &&
+    ((event: DevelopmentWorkerObservation) => {
+      try {
+        observeLifecycle(event);
+      } catch {
+        // Observation cannot change the work or its retirement.
+      }
+    });
+  const reportCancellation =
+    observeCancellation &&
+    ((event: DevelopmentWorkerCancellationObservation) => {
+      try {
+        observeCancellation(event);
+      } catch {
+        // Observation cannot change the work or its retirement.
+      }
+    });
+  let firstStop: DevelopmentWorkerStop | null = null;
+  const observeStop =
+    observe &&
+    ((stop: DevelopmentWorkerStop, workerPid: number) => {
+      if (firstStop !== null) return;
+      firstStop = stop;
+      observe({ phase: "worker-stop", workerPid, stop });
+    });
 
   try {
-    launched = await launcher.spawnDevelopment(resolve(root), signal);
+    launched = await launcher.spawnDevelopment(
+      resolve(root),
+      signal,
+      observeStop ? (pid) => observeStop("ipc-failure", pid) : undefined,
+    );
   } catch (error) {
     try {
       await spool.cleanup();
@@ -5751,6 +5829,9 @@ export async function runDevelopmentProjectWorker(
   }
 
   const { child, ipc } = launched;
+
+  observe?.({ phase: "worker-spawn", workerPid: child.pid });
+
   const transportAbortController = new AbortController();
   const owner = Object.freeze({ requestId, workerURL: selectedWorker.url });
   const attempt: MainIssuedDevelopmentSsrSelectionV1["attempt"] = Object.freeze({
@@ -5773,6 +5854,36 @@ export async function runDevelopmentProjectWorker(
   let inputEnded = false;
   let cancelSent = false;
   let ownerKillRequested = false;
+  const ownerTerminatedWorker = (): boolean =>
+    ownerKillRequested && child.killed && child.signalCode === "SIGTERM";
+  let joinedObserved = false;
+  const observeJoin =
+    observe &&
+    ((
+      settled: readonly [
+        PromiseSettledResult<number>,
+        PromiseSettledResult<unknown>,
+        PromiseSettledResult<unknown>,
+        PromiseSettledResult<void>,
+      ],
+    ) => {
+      if (joinedObserved) return;
+      joinedObserved = true;
+      const [status, out, err, disconnected] = settled;
+      const signalCode = child.signalCode;
+
+      observe({
+        phase: "worker-joined",
+        workerPid: child.pid,
+        stop: firstStop,
+        exitCode: status.status === "fulfilled" ? status.value : null,
+        signal: signalCode === "SIGTERM" ? "SIGTERM" : signalCode === null ? null : "other",
+        ownerKillRequested,
+        stdout: out.status,
+        stderr: err.status,
+        ipcDisconnected: disconnected.status === "fulfilled",
+      });
+    });
   let cancelledAfterWatches: number | undefined;
   let cancelledBeforeFirstBody: number | undefined;
   let lastWorkerReceive: Promise<unknown | undefined> | undefined;
@@ -5805,6 +5916,7 @@ export async function runDevelopmentProjectWorker(
     readonly relayAbort: () => void;
   };
   let browserFinalizationDeadline: BrowserFinalizationDeadline | undefined;
+  let browserFinalizationDeadlineExpired = false;
 
   const cleanupSpool = async (failures: unknown[]): Promise<void> => {
     if (!spoolCleanupStarted) {
@@ -5870,10 +5982,14 @@ export async function runDevelopmentProjectWorker(
     if (signal?.aborted) relayAbort();
     const timer = setTimeout(() => {
       const error = new Error("Managed browser finalization exceeded its 60-second deadline");
+      browserFinalizationDeadlineExpired = true;
+
+      if (!controller.signal.aborted || !childExited) retirementFailures.push(error);
+
       controller.abort(error);
       if (childExited) return;
+      observeStop?.("finalization-deadline", child.pid);
       transportAbortController.abort(error);
-      retirementFailures.push(error);
 
       try {
         child.kill();
@@ -5924,7 +6040,9 @@ export async function runDevelopmentProjectWorker(
       !child.killed &&
       child.exitCode === null &&
       child.signalCode === null;
+    const ipcOpenBeforeTransportAbort = reportCancellation ? ipc.isOpen() : undefined;
     transportAbortController.abort(error);
+
     try {
       const betweenFrames = ownerAbort && ipc.frameStateAfter(acknowledgedWatches) === "pending";
       const firstBodyPending =
@@ -5934,17 +6052,43 @@ export async function runDevelopmentProjectWorker(
 
       const canAttributeKill =
         ownerAbort &&
+        !browserFinalizationDeadlineExpired &&
         !childExited &&
         !child.killed &&
         child.exitCode === null &&
         child.signalCode === null &&
-        ipc.isOpen();
+        ipc.isOpen() &&
+        ipc.frameStateAfter(nextWorkerFrameId) !== "failed";
       const pendingChunkRead =
         canAttributeKill && lastWorkerReceive && Bun.peek.status(lastWorkerReceive) === "pending"
           ? lastWorkerReceive
           : undefined;
+      observeStop?.(signal?.aborted ? "controller" : "operation", child.pid);
+
+      const atKill = reportCancellation && {
+        ipcOpenAtKill: ipc.isOpen(),
+        childExitedAtKill: childExited,
+        statusPublishedAtKill: child.exitCode !== null || child.signalCode !== null,
+        killedBeforeKill: child.killed,
+        receivePending:
+          lastWorkerReceive !== undefined && Bun.peek.status(lastWorkerReceive) === "pending",
+      };
+
       child.kill();
-      ownerKillRequested = canAttributeKill && child.killed;
+      // Bun can publish killed after kill() returns.
+      ownerKillRequested = canAttributeKill;
+
+      if (atKill)
+        reportCancellation?.({
+          phase: "kill",
+          ownerAbort,
+          ipcOpenBeforeTransportAbort,
+          ...atKill,
+          canAttributeKill,
+          capturedRead: pendingChunkRead !== undefined,
+          killedAfterKill: child.killed,
+          ownerKillRequested,
+        });
 
       if (betweenFrames) cancelledAfterWatches = acknowledgedWatches;
       if (firstBodyPending) cancelledBeforeFirstBody = acknowledgedWatches + 1;
@@ -5989,6 +6133,21 @@ export async function runDevelopmentProjectWorker(
       return await task;
     } catch (error) {
       if (
+        reportCancellation &&
+        (error instanceof MissingDevelopmentBodyChunk ||
+          error instanceof MissingDevelopmentMetadataSeal)
+      )
+        reportCancellation({
+          phase: "missing-read",
+          kind: error instanceof MissingDevelopmentBodyChunk ? "body-chunk" : "metadata-seal",
+          requestMatches: error.requestId === requestId,
+          frameMatches: error.frameId === nextWorkerFrameId,
+          sameRead: error.read === cancelledChunkRead,
+          signalAborted: signal?.aborted === true,
+          frameState: ipc.frameStateAfter(error.frameId + 1),
+        });
+
+      if (
         (error instanceof MissingDevelopmentBodyChunk ||
           error instanceof MissingDevelopmentMetadataSeal) &&
         error.requestId === requestId &&
@@ -5998,8 +6157,7 @@ export async function runDevelopmentProjectWorker(
         ipc.frameStateAfter(error.frameId + 1) === "closed"
       ) {
         await exit;
-        if (ownerKillRequested && child.killed && child.signalCode === "SIGTERM")
-          throw signal.reason;
+        if (ownerTerminatedWorker()) throw signal.reason;
       }
       throw error;
     } finally {
@@ -6129,6 +6287,7 @@ export async function runDevelopmentProjectWorker(
 
           const settled = await Promise.allSettled([exit, stdout, stderr, ipc.disconnected]);
 
+          observeJoin?.(settled);
           for (const outcome of settled)
             if (outcome.status === "rejected") failures.push(outcome.reason);
 
@@ -6174,13 +6333,10 @@ export async function runDevelopmentProjectWorker(
 
     const settled = await Promise.allSettled([exit, stdout, stderr, ipc.disconnected]);
 
+    observeJoin?.(settled);
     for (const outcome of settled) if (outcome.status === "rejected") failures.push(outcome.reason);
 
-    if (
-      settled[0]?.status === "fulfilled" &&
-      settled[0].value !== 0 &&
-      !(ownerKillRequested && child.killed && child.signalCode === "SIGTERM")
-    )
+    if (settled[0]?.status === "fulfilled" && settled[0].value !== 0 && !ownerTerminatedWorker())
       failures.push(
         new Error(`Development project worker exited ${settled[0].value} after cancellation`),
       );
@@ -6376,7 +6532,7 @@ export async function runDevelopmentProjectWorker(
       ) {
         await exit;
 
-        if (child.killed && child.signalCode === "SIGTERM") throw signal.reason;
+        if (ownerTerminatedWorker()) throw signal.reason;
       }
 
       throw error;
@@ -6390,7 +6546,7 @@ export async function runDevelopmentProjectWorker(
       ) {
         await exit;
 
-        if (child.killed && child.signalCode === "SIGTERM") throw signal.reason;
+        if (ownerTerminatedWorker()) throw signal.reason;
       }
 
       throw new Error("Development project worker returned no framed result");
@@ -6473,6 +6629,8 @@ export async function runDevelopmentProjectWorker(
     } else if (first.get("kind") === "browser-prepared") {
       managedBrowserFinalizationPending = true;
       assertDevelopmentBrowserPreparedFrame(frame, requestId);
+      observe?.({ phase: "worker-prepared-frame", workerPid: child.pid });
+
       const preparation = snapshotManagedBrowserPreparation(frame.preparation, requestId);
       const preparedFrame: DevelopmentBrowserPreparedFrameV1 = Object.freeze({
         kind: "browser-prepared",
@@ -6642,6 +6800,7 @@ export async function runDevelopmentProjectWorker(
 
       const settled = await Promise.allSettled([exit, stdout, stderr, ipc.disconnected]);
 
+      observeJoin?.(settled);
       for (const outcome of settled)
         if (outcome.status === "rejected") retirementFailures.push(outcome.reason);
 

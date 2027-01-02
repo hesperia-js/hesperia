@@ -67,7 +67,211 @@ async function verifyInputs(root: string) {
   }
 }
 
-async function prepareWorkerFixture(tooling: string, root: string, gate: string) {
+const lifecycleTraceKey = "hesperia.golden-publication.worker-lifecycle";
+const lifecycleJournal = "worker-lifecycle";
+const lifecycleLimit = 48;
+const lifecycleNote = "globalThis[Symbol.for(" + JSON.stringify(lifecycleTraceKey) + ")]?.";
+
+function replaceEmitted(source: string, anchor: string, replacement: string): string {
+  assert.equal(source.split(anchor).length, 2, "Unexpected emitted lifecycle anchor");
+  return source.replace(anchor, () => replacement);
+}
+
+function labelWatchCalls(source: string, open: string, end: string, reason: string): string {
+  const start = source.indexOf(open);
+  const close = source.indexOf(end, start + open.length);
+
+  assert.ok(start >= 0 && close > start && start === source.lastIndexOf(open));
+
+  const section = source.slice(start, close);
+
+  assert.equal(section.split("rebuild();").length, 4, "Unexpected watcher rebuild sites");
+  return (
+    source.slice(0, start) +
+    section.replaceAll("rebuild();", "rebuild(" + JSON.stringify(reason) + ");") +
+    source.slice(close)
+  );
+}
+
+function instrumentDevelopmentServer(source: string): string {
+  const open = "export async function devProject(";
+  const end = "\nasync function developmentSsrSemanticSnapshot(";
+  const start = source.indexOf(open);
+  const stop = source.indexOf(end, start + open.length);
+
+  assert.ok(start >= 0 && stop > start && start === source.lastIndexOf(open));
+
+  let output = replaceEmitted(
+    source.slice(start, stop),
+    "    function rebuild() {\n        if (closed)\n            return;\n        pending = true;",
+    "    let nextDiagnosticReason;\n" +
+      '    function rebuild(reason = "other-watch") {\n' +
+      "        if (closed)\n            return;\n" +
+      "        if (!pending) nextDiagnosticReason = reason;\n        pending = true;",
+  );
+
+  output = labelWatchCalls(
+    output,
+    "const watcher = watch(directory, { recursive: requested.recursive }, (_event, filename) => {",
+    "\n                registration = {",
+    "dependency-watch",
+  );
+  output = labelWatchCalls(
+    output,
+    "watchers.push(watch(root, (_event, filename) => {",
+    "\n        if (initialAttemptLease) {",
+    "root-watch",
+  );
+  output = replaceEmitted(
+    output,
+    "if (!closed)\n                rebuild();\n        }, usedAssetAttemptIds",
+    'if (!closed)\n                rebuild("attempt-watch");\n        }, usedAssetAttemptIds',
+  );
+
+  const retain = "if (!building)\n                rebuild();\n            await building;";
+  const retainLabels = ["retain-before-handoff", "retain-during-handoff"];
+  let count = 0;
+
+  assert.equal(output.split(retain).length, 3);
+  output = output.replaceAll(retain, () => {
+    const label = retainLabels[count++];
+
+    return (
+      "if (!building)\n                rebuild(" +
+      JSON.stringify(label) +
+      ");\n            await building;"
+    );
+  });
+  output = replaceEmitted(
+    output,
+    "if (initialWatchInstall.coverageExpanded)\n            queueMicrotask(() => {\n                if (!closed && !pending)\n                    rebuild();",
+    "if (initialWatchInstall.coverageExpanded)\n            queueMicrotask(() => {\n" +
+      '                if (!closed && !pending)\n                    rebuild("initial-coverage");',
+  );
+  output = replaceEmitted(
+    output,
+    "const controller = new AbortController();\n                buildAbort = controller;",
+    "const controller = new AbortController();\n" +
+      "                " +
+      lifecycleNote +
+      '("schedule:" + nextDiagnosticReason, controller.signal);\n' +
+      "                buildAbort = controller;",
+  );
+  output = replaceEmitted(
+    output,
+    "if (building) {\n            buildAbort?.abort();",
+    "if (building) {\n            " +
+      lifecycleNote +
+      '("superseded", buildAbort?.signal);\n' +
+      "            buildAbort?.abort();",
+  );
+  const retainAbort = "pending = true;\n                                    controller.abort();";
+
+  assert.equal(output.split(retainAbort).length, 3);
+  output = output.replaceAll(
+    retainAbort,
+    'pending = true;\n                                    nextDiagnosticReason = "retained-change";\n' +
+      "                                    " +
+      lifecycleNote +
+      '("retained-change", controller.signal);\n' +
+      "                                    controller.abort();",
+  );
+  output = replaceEmitted(
+    output,
+    "async close() {\n            closed = true;\n            buildAbort?.abort();",
+    "async close() {\n            closed = true;\n" +
+      "            " +
+      lifecycleNote +
+      '("listener-close", buildAbort?.signal);\n' +
+      "            buildAbort?.abort();",
+  );
+  return source.slice(0, start) + output + source.slice(stop);
+}
+
+function instrumentDevelopmentClient(source: string): string {
+  let output = replaceEmitted(
+    source,
+    "const { child, ipc } = launched;",
+    "const { child, ipc } = launched;\n    " + lifecycleNote + '("worker-start", signal, child);',
+  );
+
+  output = replaceEmitted(
+    output,
+    "void exit.then(() => {\n        childExited = true;",
+    "void exit.then((code) => {\n        " +
+      lifecycleNote +
+      '(child.signalCode === "SIGTERM" ? "worker-exit-sigterm" : "worker-exit", signal, child, code);\n' +
+      "        childExited = true;",
+  );
+  output = replaceEmitted(
+    output,
+    "}, (error) => transportAbortController.abort(error));",
+    "}, (error) => {\n        " +
+      lifecycleNote +
+      '("worker-exit-unavailable", signal, child);\n' +
+      "        transportAbortController.abort(error);\n    });",
+  );
+  output = replaceEmitted(
+    output,
+    "retirementFailures.push(error);\n            try {\n                child.kill();",
+    "retirementFailures.push(error);\n            try {\n" +
+      "                " +
+      lifecycleNote +
+      '("finalization-deadline-kill", signal, child);\n' +
+      "                child.kill();",
+  );
+  return replaceEmitted(
+    output,
+    "child.kill();\n            ownerKillRequested = canAttributeKill && child.killed;",
+    lifecycleNote +
+      '(signal?.aborted ? "controller-kill" : "operation-kill", signal, child);\n' +
+      "            child.kill();\n            ownerKillRequested = canAttributeKill && child.killed;\n" +
+      "            " +
+      lifecycleNote +
+      '(ownerKillRequested ? "owner-kill-attributed" : "owner-kill-unattributed", signal, child);',
+  );
+}
+
+function instrumentDevelopmentLauncher(source: string): string {
+  return replaceEmitted(
+    source,
+    "let failure = originalFailure;\n                try {\n                    child?.kill();",
+    "let failure = originalFailure;\n                try {\n" +
+      "                    " +
+      lifecycleNote +
+      '("ipc-failure-kill", signal, child);\n' +
+      "                    child?.kill();",
+  );
+}
+
+async function prepareWorkerLifecycleProbe(installed: string, tooling: string): Promise<void> {
+  const edits = [
+    ["development/server.js", instrumentDevelopmentServer],
+    ["development/project-worker-client.js", instrumentDevelopmentClient],
+    ["cli-startup.js", instrumentDevelopmentLauncher],
+  ] as const;
+
+  for (const [relative, instrument] of edits) {
+    const file = join(tooling, relative);
+    const original = await readFile(join(installed, "dist", relative), "utf8");
+
+    assert.equal(await realpath(file), file);
+    assert.equal(await readFile(file, "utf8"), original);
+
+    const updated = instrument(original);
+
+    await writeFile(file, updated);
+    assert.equal(await readFile(file, "utf8"), updated);
+    assert.equal(await readFile(join(installed, "dist", relative), "utf8"), original);
+  }
+}
+
+async function prepareWorkerFixture(
+  tooling: string,
+  root: string,
+  gate: string,
+  traceLifecycle: boolean,
+) {
   const installed = join(workspace, "packages/tooling");
   const copy = dirname(tooling);
 
@@ -87,12 +291,16 @@ async function prepareWorkerFixture(tooling: string, root: string, gate: string)
     assert.equal(await realpath(file), file);
     assert.equal(await readFile(file, "utf8"), emitted);
 
+    const write = "await handle.writeFile(source);";
+    const close = "await handle.close();";
     const at = emitted.indexOf(publish);
-    const close = emitted.indexOf("await handle.close();");
-    const write = emitted.indexOf("await handle.writeFile(source);");
+    const writtenAt = emitted.indexOf(write);
+    const closedAt = emitted.indexOf(close, writtenAt + write.length);
 
-    assert.ok(write >= 0 && write < close && close < at && at === emitted.lastIndexOf(publish));
-    assert.match(emitted.slice(close, at), /if \(failures\.length === 0\) \{\s+try \{\s*$/u);
+    assert.ok(writtenAt >= 0 && writtenAt === emitted.lastIndexOf(write));
+    assert.ok(writtenAt < closedAt && closedAt < at && at === emitted.lastIndexOf(publish));
+    assert.equal(emitted.slice(writtenAt, at).split(close).length, 2);
+    assert.match(emitted.slice(closedAt, at), /if \(failures\.length === 0\) \{\s+try \{\s*$/u);
 
     const pause = `if (filename === ${JSON.stringify(join(root, declaration))}) {
                 const { mkdir } = await import("node:fs/promises");
@@ -115,6 +323,8 @@ async function prepareWorkerFixture(tooling: string, root: string, gate: string)
     await writeFile(file, patched);
     assert.equal(await readFile(file, "utf8"), patched);
   }
+
+  if (traceLifecycle) await prepareWorkerLifecycleProbe(installed, tooling);
 
   await symlink(join(installed, "node_modules"), join(copy, "node_modules"), "junction");
 }
@@ -188,20 +398,99 @@ function countWorkers(root: string, record: (event: string) => void) {
   };
 }
 
-async function development(root: string) {
+function registerWorkerLifecycle(golden: string): () => void {
+  const key = Symbol.for(lifecycleTraceKey);
+  const startedAt = performance.now();
+  const file = join(golden, lifecycleJournal);
+  const attempts = new WeakMap<AbortSignal, number>();
+  const killRequested = new WeakSet<object>();
+  let sequence = 0;
+  let attempt = 0;
+
+  assert.equal(Reflect.get(globalThis, key), undefined);
+  assert.ok(
+    Reflect.set(
+      globalThis,
+      key,
+      (phase: string, signal?: AbortSignal, child?: { readonly pid: number }, code?: number) => {
+        if (sequence > lifecycleLimit) return;
+
+        try {
+          const sequenceNumber = ++sequence;
+          const elapsedMs = Math.round(performance.now() - startedAt);
+
+          if (sequenceNumber > lifecycleLimit) {
+            appendFileSync(
+              file,
+              JSON.stringify({ sequence: sequenceNumber, phase: "truncated" }) + "\n",
+            );
+            return;
+          }
+
+          if (signal && phase.startsWith("schedule:")) attempts.set(signal, ++attempt);
+
+          let firstKill: boolean | undefined;
+
+          if (child && phase.endsWith("-kill")) {
+            firstKill = !killRequested.has(child);
+            killRequested.add(child);
+          }
+
+          const row = {
+            sequence: sequenceNumber,
+            elapsedMs,
+            phase,
+            attempt: signal ? attempts.get(signal) : undefined,
+            pid: child?.pid,
+            code,
+            firstKill,
+          };
+
+          appendFileSync(file, JSON.stringify(row) + "\n");
+        } catch {
+          // An observation must never replace a listener or worker failure.
+        }
+      },
+    ),
+  );
+
+  return () => {
+    Reflect.deleteProperty(globalThis, key);
+  };
+}
+
+async function development(root: string, traceLifecycle: boolean) {
   const golden = dirname(dirname(root));
+  const unregister = traceLifecycle ? registerWorkerLifecycle(golden) : undefined;
   const retire = countWorkers(root, (event) => {
     appendFileSync(join(golden, "worker-events"), event + "\n");
   });
 
+  const failures: unknown[] = [];
+
   try {
     await import(pathToFileURL(join(golden, "optional-styling-development.ts")).href);
+  } catch (cause) {
+    failures.push(cause);
   } finally {
-    await retire();
+    try {
+      await retire();
+    } catch (cause) {
+      failures.push(cause);
+    } finally {
+      unregister?.();
+    }
   }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Development fixture and worker retirement failed", {
+      cause: failures[0],
+    });
 }
 
-async function control() {
+async function control(traceLifecycle: boolean) {
   // Keep the application inventory separate from the copied Golden workspace links.
   const scratch = await mkdtemp(join(await realpath(import.meta.dir), ".golden-publication-"));
   const golden = join(scratch, "golden");
@@ -218,6 +507,7 @@ async function control() {
   const errors: string[] = [];
   const started = Promise.withResolvers<void>();
   const journal = join(golden, "worker-events");
+  const lifecycle = join(golden, lifecycleJournal);
   const gate = join(scratch, "writers");
   const developmentStarts: string[] = [];
   const productionStarts: string[] = [];
@@ -234,6 +524,7 @@ async function control() {
   let missedName = false;
   let cancelled = false;
   let overlap: string[] | undefined;
+  let workerLifecycle: unknown[] | undefined;
   const failures: unknown[] = [];
   const cleanup: unknown[] = [];
 
@@ -276,7 +567,9 @@ async function control() {
     assert.equal(expected.declaration.filename, join(root, declaration));
     expectedBody = expected.declaration.source;
     await writeFile(journal, "", { flag: "wx" });
-    await prepareWorkerFixture(tooling, root, gate);
+    if (traceLifecycle) await writeFile(lifecycle, "", { flag: "wx" });
+
+    await prepareWorkerFixture(tooling, root, gate, traceLifecycle);
     const { prepareBuild }: typeof import("@hesperia/tooling/project-service") = await import(
       pathToFileURL(join(tooling, "project-service.js")).href
     );
@@ -353,7 +646,13 @@ async function control() {
       spawnChild() {
         return spawn(
           process.execPath,
-          ["--conditions=development", import.meta.path, "development", root],
+          [
+            "--conditions=development",
+            import.meta.path,
+            "development",
+            root,
+            ...(traceLifecycle ? ["--trace-session-worker"] : []),
+          ],
           {
             cwd: workspace,
             env: {
@@ -547,6 +846,17 @@ async function control() {
     for (const outcome of retirements)
       if (outcome.status === "rejected") cleanup.push(outcome.reason);
 
+    if (traceLifecycle && ownerJoined) {
+      try {
+        const lifecycleLines = (await readFile(lifecycle, "utf8")).split("\n").filter(Boolean);
+
+        assert.ok(lifecycleLines.length <= lifecycleLimit + 1, "Worker lifecycle cap exceeded");
+        workerLifecycle = lifecycleLines.map((line): unknown => JSON.parse(line));
+      } catch (cause) {
+        cleanup.push(cause);
+      }
+    }
+
     try {
       if (ownerJoined) {
         const workerEvents = (await readFile(journal, "utf8")).trim().split("\n");
@@ -602,6 +912,7 @@ async function control() {
         published,
         observerReady,
         overlap,
+        workerLifecycle,
         stages: staged.size,
         observed: observed.length,
       }),
@@ -650,6 +961,7 @@ async function control() {
 }
 
 if (import.meta.main) {
-  if (process.argv[2] === "development") await development(process.argv[3]!);
-  else await control();
+  if (process.argv[2] === "development")
+    await development(process.argv[3]!, process.argv[4] === "--trace-session-worker");
+  else await control(process.argv[2] === "--trace-session-worker");
 }
