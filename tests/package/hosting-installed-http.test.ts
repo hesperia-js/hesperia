@@ -9590,10 +9590,20 @@ async function runInstalledDataResume(mode: boolean | "channel", replayGraphActi
       if (hash(original) !== "c31279aeb03d438c36e8eb660801a6da694f4a15f71efc7322fa95ff095b4604")
         throw new Error("The mounted Query comparison source changed");
 
-      const retained = original.replace(
-        '  const receipt = client.state("idle");\n',
-        '  const receipt = client.state("idle");\n\n  void invalidate;\n',
-      );
+      const retained = original
+        .replace(
+          '  const receipt = client.state("idle");\n',
+          '  const receipt = client.state("idle");\n\n  void invalidate;\n',
+        )
+        .replace(
+          "on:click={() => window.history.back()}",
+          [
+            "on:click={() => {",
+            '          console.info("q15-page-return-handler");',
+            "          window.history.back();",
+            "        }}",
+          ].join("\n"),
+        );
       const selected = replayGraphAction
         ? retained
             .replace(
@@ -9606,8 +9616,8 @@ async function runInstalledDataResume(mode: boolean | "channel", replayGraphActi
             )
         : retained;
       const expected = replayGraphAction
-        ? "b27316101d89510fe19d64e71d51e330932c59483b3bad08057f7da2c391903c"
-        : "b1b6cbc6a5ebecc29598b56e09ebdebdaa8961d0c6fc994ea267230a2505dd58";
+        ? "1099a24a9e0afa8bc9f697ace4c1ad27e0716c1af9c09fe65e2876d38007d281"
+        : "2f9d7ac2b3f2e4046bc4c9a033b1523bcebc7676384baf42610380b73a91560e";
 
       if (hash(selected) !== expected)
         throw new Error("The mounted Query comparison route changed");
