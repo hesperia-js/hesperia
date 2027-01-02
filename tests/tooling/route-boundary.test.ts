@@ -1,15 +1,22 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, posix, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createBunHostServer } from "../../packages/hosting/src/adapters/bun.ts";
 import {
   createTargetedHost,
   readTargetedBuild,
   type CapturedServerBuild,
 } from "../../packages/hosting/src/index.ts";
-import type { BrowserRouteGuardCaptureV1 } from "../../packages/hosting/src/native-closure-output.ts";
+import type { DevelopmentSsrOutputGraphV1 } from "../../packages/hosting/src/development-ssr-capture.ts";
+import {
+  sourceMetadataFilename,
+  type BrowserRouteGuardCaptureV1,
+} from "../../packages/hosting/src/native-closure-output.ts";
 import type { NativeFinalServerClosureV2 } from "../../packages/hosting/src/native-closure-record-data.ts";
 import { readCanonicalClosureEvidence } from "../../packages/hosting/src/native-closure-projection.ts";
 import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
+import { sourceKey } from "../../packages/tooling/src/utils.ts";
 import { captureRejection } from "./capture-rejection.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
@@ -328,7 +335,7 @@ async function withNativeProductionRouteBoundary(
   routeBody: string,
   shellSource: string,
   expectedLoaderValue: string,
-  assertCapture: (capture: CapturedServerBuild) => Promise<void>,
+  assertCapture: (capture: CapturedServerBuild, buildDirectory: string) => Promise<void>,
 ): Promise<void> {
   const root = await projectRoot();
 
@@ -343,20 +350,27 @@ async function withNativeProductionRouteBoundary(
     await writeFile(join(root, "app.tsx"), shellSource);
 
     await writeFile(
+      join(root, "src/routes/shared.ts"),
+      'export function formatLabel(value: string) { return "route-boundary-shared:" + value; }\n',
+    );
+
+    await writeFile(
       join(root, "src/routes/+page.tsx"),
       `import type { Page as HesperiaPage } from "hesperia";
+import { formatLabel } from "./shared.ts";
 
 export default function Page(props: HesperiaPage.Props) {
   const loaderValue: string = props.routeData["/"]();
 
-  return <main><output id="route-boundary-loader">{loaderValue}</output></main>;
+  return <main data-shared-label={formatLabel("page")}><output id="route-boundary-loader">{loaderValue}</output></main>;
 }
 `,
     );
 
     await writeFile(
       join(root, "src/routes/+route.ts"),
-      `${routeBody}
+      `import { formatLabel } from "./shared.ts";
+${routeBody}
   render: {
     clientRender: "required",
     ssr: "required",
@@ -409,7 +423,12 @@ export default function Page(props: HesperiaPage.Props) {
     const closure = readCanonicalClosureEvidence(
       new Uint8Array(await evidence.arrayBuffer()),
       "The native route-boundary closure evidence is not canonical",
-    ) as { readonly targets: { readonly server: NativeFinalServerClosureV2 } };
+    ) as {
+      readonly targets: { readonly server: NativeFinalServerClosureV2 };
+      readonly outputCapture?: {
+        readonly browser?: { readonly outputGraph: readonly DevelopmentSsrOutputGraphV1[] };
+      };
+    };
     const issuer = join(root, ".hesperia/generated/__hesperia_native_owner_v1.mts");
     const owner = await realpath(join(root, "node_modules/hesperia/dist/runtime/native-owner.js"));
     const ownerDigest =
@@ -431,30 +450,68 @@ export default function Page(props: HesperiaPage.Props) {
     expect(await realpath(resolve(root, edge.result.filename))).toBe(owner);
     expect(edge.result.digest).toBe(ownerDigest);
 
-    await assertCapture(captured.inventory);
+    await assertCapture(captured.inventory, output);
+
+    const resumeAsset = captured.inventory.hosting.serverPages?.[0]?.resumeAsset;
+    const resumeModule = resumeAsset && captured.inventory.files.get(resumeAsset);
+    const browserGraph = closure.outputCapture?.browser?.outputGraph;
+
+    if (!resumeAsset || !resumeModule || !browserGraph)
+      throw new Error("The hydrated route has no captured resume module or browser graph");
+
+    expect(browserGraph.some(({ path }) => path === resumeAsset)).toBe(true);
+
+    const resumeInputSources = browserGraph.flatMap(({ inputs }) =>
+      Object.entries(inputs)
+        .filter(
+          ([input, { bytesInOutput }]) =>
+            bytesInOutput > 0 && input.startsWith("hesperia-server-virtual-resume-compiled:"),
+        )
+        .map(([input]) => {
+          const filename = sourceMetadataFilename(input, "browser", "route-boundary resume input")
+            .replaceAll("\\", "/")
+            .replace(/^\/(?=[A-Za-z]:\/)/u, "");
+
+          return sourceKey(resolve(root, filename));
+        }),
+    );
+
+    expect(resumeInputSources).toContain(sourceKey(join(root, "src/routes/+page.tsx")));
+    expect(resumeInputSources).toContain(sourceKey(join(root, "src/routes/shared.ts")));
 
     const resource = await createTargetedHost(captured);
 
+    if (resource.kind !== "server") {
+      await resource.close();
+      throw new Error("The capture did not admit a server Host");
+    }
+
+    const listener = await createBunHostServer(resource, {
+      hostname: "127.0.0.1",
+      port: 0,
+    });
+
     try {
-      if (resource.kind !== "server") throw new Error("The capture did not admit a server Host");
-
-      const response = await resource.host.handle(
-        new Request("http://localhost/", {
-          headers: { accept: "text/html" },
-          signal: AbortSignal.timeout(10_000),
-        }),
-      );
-
-      if (!response) throw new Error("The server Host did not handle the captured Page");
-
+      const requestURL = new URL("/", listener.server.url);
+      const response = await fetch(requestURL, {
+        redirect: "manual",
+        headers: { accept: "text/html" },
+        signal: AbortSignal.timeout(10_000),
+      });
       const html = await response.text();
 
       expect(response.status).toBe(200);
 
       let outputCount = 0;
       let renderedValue = "";
+      const resumeSources: (string | null)[] = [];
 
       await new HTMLRewriter()
+        .on('script[type="module"][data-hesperia-resume-entry]', {
+          element(element) {
+            resumeSources.push(element.getAttribute("src"));
+          },
+        })
         .on("output#route-boundary-loader", {
           element() {
             outputCount += 1;
@@ -468,8 +525,26 @@ export default function Page(props: HesperiaPage.Props) {
 
       expect(outputCount).toBe(1);
       expect(renderedValue).toBe(expectedLoaderValue);
+      expect(resumeSources).toHaveLength(1);
+
+      const [resumeSource] = resumeSources;
+
+      if (!resumeSource) throw new Error("The native document has no resume script source");
+
+      const resumeURL = new URL(resumeSource, requestURL);
+
+      expect(resumeURL.origin).toBe(requestURL.origin);
+      expect(resumeURL.pathname.endsWith(resumeAsset)).toBe(true);
+
+      const servedResume = await fetch(resumeURL, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      expect(servedResume.status).toBe(200);
+      expect(await servedResume.text()).toBe(await resumeModule.text());
     } finally {
-      await resource.close();
+      await listener.close();
     }
   } finally {
     await unlinkFrameworkPackages(root);
@@ -484,7 +559,10 @@ console.log("server-route-side-effect");
 const guard = () => true;
 export default route({
   guard,
-  load: () => "server-loader-marker",`,
+  load: () => formatLabel("server-loader-marker"),
+  entries: async (): Promise<readonly { params: {}; search: {}; inputs: {} }[]> => {
+    throw new Error("SSR must not enumerate entries");
+  },`,
     `import type { Component, Rendered } from "hesperia";
 import type definition from "./src/routes/+route.ts";
 type Configuration = typeof definition;
@@ -494,7 +572,7 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
   return <html><head></head><body data-field={field}>{props.children()}</body></html>;
 }
 `,
-    "server-loader-marker",
+    "route-boundary-shared:server-loader-marker",
     async (capture) => {
       const scripts = await Promise.all(
         [...capture.files]
@@ -503,8 +581,14 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
       );
 
       expect(scripts).not.toHaveLength(0);
-      expect(scripts.join("\n")).not.toContain("server-loader-marker");
-      expect(scripts.join("\n")).not.toContain("server-route-side-effect");
+
+      const browserCode = scripts.join("\n");
+
+      expect(browserCode).toContain("route-boundary-loader");
+      expect(browserCode).toContain("route-boundary-shared:");
+      expect(browserCode).not.toContain("server-loader-marker");
+      expect(browserCode).not.toContain("server-route-side-effect");
+      expect(browserCode).not.toContain("SSR must not enumerate entries");
     },
   );
 }, 240_000);
@@ -516,15 +600,16 @@ const serverMarker = "SERVER_ROUTE_LOAD";
 const guard = () => redirect("/login");
 export default route({
   guard,
-  load: () => serverMarker,`,
+  load: () => formatLabel(serverMarker),
+  inputs: { locale: { query: "locale" } },`,
     `import type { Component, Rendered } from "hesperia";
 
 export default function App(props: Component.Props<{ children: Rendered }>) {
   return <html><head></head><body data-app="app">{props.children()}</body></html>;
 }
 `,
-    "SERVER_ROUTE_LOAD",
-    async (capture) => {
+    "route-boundary-shared:SERVER_ROUTE_LOAD",
+    async (capture, buildDirectory) => {
       const evidence = capture.serverFiles.get("closure-evidence.json");
 
       if (!evidence) throw new Error("The published native build has no closure evidence");
@@ -580,8 +665,29 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
       expect(browserCode).not.toContain('import("/assets/routes/guard-');
       expect(browserCode).not.toContain("SERVER_ROUTE_LOAD");
 
-      const encoded = Buffer.from(guardCode).toString("base64");
-      const module = await import(`data:text/javascript;base64,${encoded}#native-route-boundary`);
+      expect(new Bun.Transpiler({ loader: "js" }).scanImports(guardCode)).toStrictEqual([]);
+
+      const record: { readonly assetDirectory?: unknown } = JSON.parse(
+        await readFile(join(buildDirectory, "hesperia-build.json"), "utf8"),
+      );
+      const { assetDirectory } = record;
+
+      if (
+        typeof assetDirectory !== "string" ||
+        !/^\.captures\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\/assets$/u.test(assetDirectory)
+      )
+        throw new Error("The published guard has no canonical asset directory");
+
+      const assetRoot = join(buildDirectory, assetDirectory);
+      const guardFilename = join(assetRoot, outputUrl.slice("/assets/".length));
+      const guardMapFilename = join(dirname(guardFilename), posix.basename(guard.map.path));
+      const guardBytes = await readFile(guardFilename);
+      const guardMapBytes = await readFile(guardMapFilename);
+
+      expect(guardBytes.equals(Buffer.from(await entry.arrayBuffer()))).toBe(true);
+      expect(guardMapBytes.equals(Buffer.from(await map.arrayBuffer()))).toBe(true);
+
+      const module = await import(pathToFileURL(guardFilename).href);
 
       expect(module.default()).toStrictEqual({ redirect: "/login" });
     },
