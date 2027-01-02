@@ -34,6 +34,7 @@ type Terminal = { readonly kind: "closed" } | { readonly kind: "failed"; readonl
 type Reader<T> = {
   readonly resolve: (result: IteratorResult<T>) => void;
   readonly reject: (cause: unknown) => void;
+  next: Reader<T> | undefined;
 };
 
 /** @internal Capture Link callbacks before Apollo normalizes or filters them. */
@@ -65,8 +66,10 @@ export function createSubscriptionLink(): ApolloLink {
 class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>> {
   readonly context: DefaultContext = { [contextKey]: this };
 
-  #values: GraphQLResult<T>[] = [];
-  #readers: Reader<GraphQLResult<T>>[] = [];
+  #values: (GraphQLResult<T> | undefined)[] = [];
+  #head = 0;
+  #firstReader: Reader<GraphQLResult<T>> | undefined;
+  #lastReader: Reader<GraphQLResult<T>> | undefined;
   #terminal: Terminal | undefined;
   #frame: Frame<T> | undefined;
   #subscription: Subscription | undefined;
@@ -149,14 +152,20 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
 
   next(): Promise<IteratorResult<GraphQLResult<T>>> {
     return new Promise((resolve, reject) => {
-      this.#readers.push({ resolve, reject });
+      const reader = { resolve, reject, next: undefined };
+
+      if (this.#lastReader) this.#lastReader.next = reader;
+      else this.#firstReader = reader;
+
+      this.#lastReader = reader;
 
       this.flush();
     });
   }
 
   async return(): Promise<IteratorResult<GraphQLResult<T>>> {
-    this.#values.length = 0;
+    this.clearValues();
+
     this.#terminal = { kind: "closed" };
 
     const terminal = this.finish(this.#terminal);
@@ -167,7 +176,7 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
   }
 
   async throw(cause?: unknown): Promise<IteratorResult<GraphQLResult<T>>> {
-    this.#values.length = 0;
+    this.clearValues();
 
     const terminal = this.finish({ kind: "failed", cause });
 
@@ -262,27 +271,56 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
     return this.#terminal ?? terminal;
   }
 
+  private clearValues(): void {
+    this.#values.length = 0;
+    this.#head = 0;
+  }
+
   private flush(): void {
-    while (this.#readers.length > 0 && this.#values.length > 0) {
-      this.#readers.shift()!.resolve({ done: false, value: this.#values.shift()! });
+    while (this.#firstReader && this.#values.length > 0) {
+      const value = this.#values[this.#head]!;
+
+      this.#values[this.#head++] = undefined;
+
+      if (this.#head === this.#values.length) this.clearValues();
+      else if (this.#head >= 1024 && this.#head * 2 >= this.#values.length) {
+        this.#values = this.#values.slice(this.#head);
+        this.#head = 0;
+      }
+
+      const reader = this.#firstReader;
+
+      this.#firstReader = reader.next;
+
+      if (!this.#firstReader) this.#lastReader = undefined;
+
+      reader.resolve({ done: false, value });
     }
 
     if (this.#terminal === undefined || this.#values.length > 0) return;
 
-    for (const reader of this.#readers.splice(0)) {
+    let reader = this.#firstReader;
+
+    this.#firstReader = undefined;
+    this.#lastReader = undefined;
+
+    while (reader) {
       if (this.#terminal.kind === "failed") reader.reject(this.#terminal.cause);
       else reader.resolve({ done: true, value: undefined });
+
+      reader = reader.next;
     }
   }
 
   private abort = (): void => {
-    this.#values.length = 0;
+    this.clearValues();
 
     this.fail(this.#signal.reason);
   };
 
   private stop = (): void => {
-    this.#values.length = 0;
+    this.clearValues();
+
     const cause = new Error("The GraphQL client has been stopped");
 
     const terminal = this.finish({ kind: "failed", cause });
