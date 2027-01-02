@@ -119,13 +119,26 @@ export interface RuntimeContext {
 
 type CleanupSlotState = "pending" | "fulfilled" | "rejected";
 
+interface CleanupFailureOccurrence {
+  reported?: boolean;
+}
+
+interface CleanupFailureCause {
+  readonly reason: unknown;
+  readonly occurrence: CleanupFailureOccurrence;
+  readonly supplemental?: boolean;
+}
+
 interface CleanupFailureSlot {
   asynchronous: boolean;
   incomplete: boolean;
   state: CleanupSlotState;
   reason?: unknown;
-  causes?: readonly unknown[];
+  cause?: CleanupFailureCause;
+  causes?: readonly CleanupFailureCause[];
+  observed?: boolean;
   reportable?: boolean;
+  supplemental?: boolean;
 }
 
 type OwnerRetirementMode = "sync" | "join";
@@ -185,6 +198,7 @@ const ownerRetirementByPromise = new WeakMap<Promise<void>, OwnerRetirementOpera
 const ownerRetirementByOwner = new WeakMap<Owner, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<Owner, Set<Promise<void>>>();
 const actualOwnerInstances = new WeakSet<Owner>();
+const retirementAggregateCauses = new WeakMap<AggregateError, readonly CleanupFailureCause[]>();
 
 function bindOwnerRetirementAliases(owner: Owner, operation: OwnerRetirementOperation): void {
   ownerRetirementByOwner.set(owner, operation);
@@ -202,22 +216,87 @@ function observeSyncRetirementPromise(operation: OwnerRetirementOperation): void
   nativeReflectApply(nativePromiseThen, operation.promise, [undefined, () => undefined]);
 }
 
+function retirementFailureCauses(reason: unknown): readonly CleanupFailureCause[] {
+  if (!(reason instanceof AggregateError) || reason.message !== "Component cleanup failed") {
+    return [{ reason, occurrence: {} }];
+  }
+
+  const reasons: unknown[] = [...reason.errors];
+  const causes = retirementAggregateCauses.get(reason);
+
+  if (
+    causes &&
+    causes.length === reasons.length &&
+    causes.every((cause, index) => Object.is(cause.reason, reasons[index]))
+  ) {
+    return causes;
+  }
+
+  return reasons.map((item) => ({ reason: item, occurrence: {} }));
+}
+
 function cleanupFailureAggregate(
   failures: readonly CleanupFailureSlot[],
-  message: string,
+  reporting = false,
 ): AggregateError | undefined {
-  const reasons = failures
-    .filter((failure) => failure.state === "rejected")
-    .flatMap((failure) => failure.causes ?? [failure.reason]);
+  const causes: CleanupFailureCause[] = [];
 
-  return reasons.length ? new AggregateError(reasons, message) : undefined;
+  for (const failure of failures) {
+    if (failure.state !== "rejected") continue;
+
+    if (failure.causes) {
+      for (const cause of failure.causes) {
+        causes.push(failure.supplemental ? { ...cause, supplemental: true } : cause);
+      }
+
+      continue;
+    }
+
+    failure.cause ??= { reason: failure.reason, occurrence: {} };
+    causes.push(failure.cause);
+  }
+
+  if (!causes.length) return undefined;
+
+  let included = causes;
+
+  if (causes.some((cause) => cause.supplemental)) {
+    // Preserve ordinary slots and include a recovered cause only when it adds an occurrence.
+    const seen = new Set(
+      causes.filter((cause) => !cause.supplemental).map((cause) => cause.occurrence),
+    );
+
+    included = causes.filter((cause) => {
+      if (!cause.supplemental) return true;
+      if (seen.has(cause.occurrence) || (reporting && cause.occurrence.reported)) return false;
+
+      seen.add(cause.occurrence);
+
+      return true;
+    });
+  }
+
+  if (!included.length) return undefined;
+
+  const aggregate = new AggregateError(
+    included.map((cause) => cause.reason),
+    "Component cleanup failed",
+  );
+
+  if (reporting) {
+    for (const cause of included) cause.occurrence.reported = true;
+  } else {
+    retirementAggregateCauses.set(aggregate, included);
+  }
+
+  return aggregate;
 }
 
 function reportRetirementFailures(
   operation: OwnerRetirementOperation,
   failures: readonly CleanupFailureSlot[],
 ): { readonly threw: boolean; readonly reason?: unknown } {
-  const aggregate = cleanupFailureAggregate(failures, "Component cleanup failed");
+  const aggregate = cleanupFailureAggregate(failures, true);
 
   if (!aggregate) return { threw: false };
 
@@ -234,7 +313,7 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   if (operation.settled || !operation.teardownFinished || operation.pending !== 0) return;
 
   operation.settled = true;
-  const aggregate = cleanupFailureAggregate(operation.failures, "Component cleanup failed");
+  const aggregate = cleanupFailureAggregate(operation.failures);
   const active = ownerRetirementOperations.get(operation.initiator.context);
 
   active?.operations.delete(operation);
@@ -261,6 +340,7 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
 function retirementDependsOn(
   operation: OwnerRetirementOperation,
   target: OwnerRetirementOperation,
+  observedOnly = false,
   visited = new Set<OwnerRetirementOperation>(),
 ): boolean {
   if (operation === target) return true;
@@ -268,8 +348,10 @@ function retirementDependsOn(
 
   visited.add(operation);
 
-  for (const dependency of operation.dependencies)
-    if (retirementDependsOn(dependency, target, visited)) return true;
+  for (const dependency of operation.dependencies) {
+    if (observedOnly && !operation.dependencySlots.get(dependency)?.observed) continue;
+    if (retirementDependsOn(dependency, target, observedOnly, visited)) return true;
+  }
 
   return false;
 }
@@ -301,6 +383,7 @@ function dependOnOwnerRetirement(
   operation: OwnerRetirementOperation,
   dependency: OwnerRetirementOperation,
   dependencySlot?: CleanupFailureSlot,
+  supplemental = false,
 ): void {
   if (operation.settled || operation.dependencies.has(dependency)) return;
 
@@ -311,6 +394,7 @@ function dependOnOwnerRetirement(
   };
 
   if (!dependencySlot) operation.failures.push(slot);
+  if (supplemental) slot.supplemental = true;
 
   if (operation === dependency || retirementDependsOn(dependency, operation)) {
     storeSynchronousIncompleteFailure(operation, slot, new CleanupRetirementCycleFault());
@@ -337,15 +421,13 @@ function dependOnOwnerRetirement(
         slot.state = "rejected";
         slot.reason = reason;
         slot.incomplete = dependency.incomplete;
-        slot.causes =
-          reason instanceof AggregateError && reason.message === "Component cleanup failed"
-            ? [...reason.errors]
-            : [reason];
+        slot.causes = retirementFailureCauses(reason);
         operation.incomplete ||= dependency.incomplete;
         operation.pending--;
         finishOwnerRetirement(operation);
       },
     ]);
+    slot.observed = true;
   } catch (reason) {
     operation.pending--;
     storeSynchronousIncompleteFailure(operation, slot, new CleanupObservationFault(reason));
@@ -365,7 +447,9 @@ function retirementDepth(initiator: Owner): number | undefined {
   return depth;
 }
 
-function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
+function registerOwnerRetirement(
+  operation: OwnerRetirementOperation,
+): OwnerRetirementOperation[] | undefined {
   const { initiator } = operation;
   const active = ownerRetirementOperations.get(initiator.context);
 
@@ -410,6 +494,8 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     return;
   }
 
+  let deferred: OwnerRetirementOperation[] | undefined;
+
   for (const candidate of pending) {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
@@ -423,8 +509,15 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
           ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
       );
 
-    if (!hasIntermediateOperation) dependOnOwnerRetirement(operation, candidate);
+    if (hasIntermediateOperation) {
+      deferred ??= [];
+      deferred.push(candidate);
+    } else {
+      dependOnOwnerRetirement(operation, candidate);
+    }
   }
+
+  return deferred;
 }
 
 function makeOwnerRetirementOperation(
@@ -893,9 +986,18 @@ export class Owner {
 
     if (mode === "sync") observeSyncRetirementPromise(operation);
 
-    registerOwnerRetirement(operation);
+    const deferred = registerOwnerRetirement(operation);
 
     this.destroy(reason, operation, closeAdmission);
+
+    // A moved descendant can detach before an intermediate owner observes its retirement.
+    if (deferred) {
+      for (const dependency of deferred) {
+        if (!retirementDependsOn(operation, dependency, true))
+          dependOnOwnerRetirement(operation, dependency, undefined, true);
+      }
+    }
+
     operation.teardownFinished = true;
 
     if (
