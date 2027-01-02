@@ -1198,7 +1198,7 @@ interface BuildConfig {
 
 const reviewedProfileBuildSources = [
   ["scripts/build-packages.ts", "bd4ad4dae3cc0eb1ef68d84e284211b4f8f3b254874c022596935c6019f04261"],
-  ["scripts/build-profiles.ts", "3d12072bbae4e8590eddaa67a6f28d93ddf6833edbb8a60826888b427a258156"],
+  ["scripts/build-profiles.ts", "d7bbeb1dada2f28900bec1b9a404e2435e8ae2c547e3b39d008931afc834c912"],
   [
     "scripts/assertion-specialization.ts",
     "ebe02641b8568020979cbfb3855bf659f18048722ae5a680b2cdbfb0478acc88",
@@ -1467,6 +1467,77 @@ function resolveRelativeImport(
   return sources?.size === 1 ? [...sources][0] : undefined;
 }
 
+const runtimeDefinitionsRequest = "#hesperia-development-definitions";
+const runtimeDefinitionsIssuer = "packages/hesperia/src/runtime/application.ts";
+
+function runtimeDefinitionsSources(
+  snapshot: SourceSnapshot,
+  foldedPaths: ReadonlyMap<string, readonly string[]>,
+  outputs: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> | undefined {
+  const packageRoot = "packages/hesperia";
+  const manifestPath = `${packageRoot}/package.json`;
+  const expectedOwners = ["browser", "native"].map(
+    (target) => `${packageRoot}/src/runtime/development-definitions.${target}.ts`,
+  );
+
+  if (
+    [runtimeDefinitionsIssuer, manifestPath, ...expectedOwners].some(
+      (path) =>
+        !snapshot.regularPaths.has(path) || foldedPaths.get(path.toUpperCase())?.length !== 1,
+    ) ||
+    ["src", "src/runtime"].some((path) =>
+      foldedPaths.has(`${packageRoot}/${path}/package.json`.toUpperCase()),
+    )
+  ) {
+    return undefined;
+  }
+
+  const text = snapshot.packageJsons.get(manifestPath);
+
+  if (text === undefined) return undefined;
+
+  let conditions: Record<string, unknown>;
+
+  try {
+    const manifest = asRecord(parseJson(text, manifestPath), manifestPath);
+
+    if (manifest.name !== "hesperia") return undefined;
+    const imports = asRecord(manifest.imports, "Runtime package imports");
+
+    conditions = asRecord(imports[runtimeDefinitionsRequest], runtimeDefinitionsRequest);
+  } catch {
+    return undefined;
+  }
+
+  function runtimeTargets(root: string): Record<string, string> {
+    const native = `${root}/runtime/development-definitions.native.js`;
+
+    return {
+      workerd: native,
+      bun: native,
+      node: native,
+      browser: `${root}/runtime/development-definitions.browser.js`,
+      default: native,
+    };
+  }
+
+  const expected = {
+    types: "./dist/runtime/development-definitions.browser.d.ts",
+    development: runtimeTargets("./dist/development"),
+    ...runtimeTargets("./dist"),
+  };
+
+  if (JSON.stringify(conditions) !== JSON.stringify(expected)) return undefined;
+
+  const sources = profiledExportSources(conditions, packageRoot, foldedPaths, outputs);
+
+  return sources?.size === expectedOwners.length &&
+    expectedOwners.every((path) => sources.has(path))
+    ? sources
+    : undefined;
+}
+
 function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGraph {
   const nodes = new Set<string>();
   const edges: DependencyEdge[] = [];
@@ -1514,6 +1585,32 @@ function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGrap
     }
 
     for (const specifier of parsed.specifiers) {
+      if (
+        specifier === runtimeDefinitionsRequest ||
+        (consumer === runtimeDefinitionsIssuer && specifier.startsWith("#"))
+      ) {
+        const sources =
+          consumer === runtimeDefinitionsIssuer && specifier === runtimeDefinitionsRequest
+            ? runtimeDefinitionsSources(snapshot, foldedPaths, profiledOutputs)
+            : undefined;
+
+        if (sources) {
+          for (const dependency of sources) {
+            nodes.add(dependency);
+
+            edges.push({ consumer, dependency, revisions: [] });
+          }
+        } else {
+          incompleteDependencies.push({
+            path: consumer,
+            kind: "invalid",
+            reason: `${label}: private import ${JSON.stringify(specifier)} from ${consumer} has no reviewed development definitions owners`,
+          });
+        }
+
+        continue;
+      }
+
       const relative = resolveRelativeImport(consumer, specifier, snapshot.paths, emittedSources);
       let dependencies = relative ? [relative] : [];
       let unresolvedWorkspaceImport = false;

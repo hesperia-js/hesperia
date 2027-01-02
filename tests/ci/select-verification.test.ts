@@ -281,6 +281,145 @@ test.each([
   });
 });
 
+test("tracks both private development definitions owners and rejects an unproved route", async () => {
+  await withRepo(async (repo) => {
+    const workspace = resolve(import.meta.dir, "../..");
+    const packageRoot = "packages/hesperia";
+    const manifest = `${packageRoot}/package.json`;
+    const issuer = `${packageRoot}/src/runtime/application.ts`;
+    const browser = `${packageRoot}/src/runtime/development-definitions.browser.ts`;
+    const native = `${packageRoot}/src/runtime/development-definitions.native.ts`;
+    const projector = "scripts/build-profiles.ts";
+    const request = "#hesperia-development-definitions";
+    const browserBody = "export const load = (url: URL) => import(url.href);";
+    const nativeBody = 'export function load(): never { throw new TypeError("Native"); }';
+    const projectorBody = await readFile(join(workspace, projector), "utf8");
+
+    for (const path of [
+      "scripts/build-packages.ts",
+      "scripts/assertion-specialization.ts",
+      "scripts/neutral-main-import.ts",
+      "scripts/staged-private-types.ts",
+      "packages/create-hesperia/scripts/build-creator.ts",
+    ]) {
+      await put(repo, path, await readFile(join(workspace, path), "utf8"));
+    }
+
+    function targets(root: string) {
+      const native = `${root}/runtime/development-definitions.native.js`;
+
+      return {
+        workerd: native,
+        bun: native,
+        node: native,
+        browser: `${root}/runtime/development-definitions.browser.js`,
+        default: native,
+      };
+    }
+
+    const development = targets("./dist/development");
+    const { default: fallback, ...namedDevelopment } = development;
+    const expected = {
+      types: "./dist/runtime/development-definitions.browser.d.ts",
+      development,
+      ...targets("./dist"),
+    };
+
+    function manifestBody(conditions: Record<string, unknown>): string {
+      return JSON.stringify({
+        name: "hesperia",
+        type: "module",
+        scripts: { build: "bunx --bun --no-install tsc -p tsconfig.build.json" },
+        imports: { [request]: conditions },
+      });
+    }
+
+    await put(repo, projector, projectorBody);
+    await put(
+      repo,
+      "package.json",
+      JSON.stringify({ scripts: { build: "bun run scripts/build-packages.ts" } }),
+    );
+    await put(repo, manifest, manifestBody(expected));
+    await put(
+      repo,
+      `${packageRoot}/tsconfig.build.json`,
+      JSON.stringify({
+        compilerOptions: {
+          noEmit: false,
+          declaration: true,
+          module: "ESNext",
+          rootDir: "./src",
+          outDir: "./dist",
+        },
+        include: ["src/**/*.ts"],
+        exclude: [],
+      }),
+    );
+    await put(repo, issuer, `export { load } from "${request}";`);
+    await put(repo, browser, browserBody);
+    await put(repo, native, nativeBody);
+    const base = commit(repo);
+
+    await put(repo, native, nativeBody.replace("Native", "Native definitions"));
+    const positive = readSourceImpact({ repoPath: repo, base, head: commit(repo) });
+
+    expect(
+      positive.headGraph.edges
+        .filter(({ consumer }) => consumer === issuer)
+        .map(({ dependency }) => dependency)
+        .sort(),
+    ).toEqual([browser, native]);
+    expect(positive.headGraph.opaqueConsumers.has(browser)).toBe(true);
+    expect(positive.headGraph.opaqueConsumers.has(native)).toBe(false);
+    expect(positive.headGraph.incompleteDependencies.some(({ path }) => path === issuer)).toBe(
+      false,
+    );
+
+    const refusals = [
+      [
+        manifest,
+        manifestBody({ ...expected, development: { default: fallback, ...namedDevelopment } }),
+      ],
+      [
+        manifest,
+        manifestBody({ ...expected, development: { ...development, browser: development.node } }),
+      ],
+      [`${packageRoot}/src/runtime/package.json`, "{}"],
+      [issuer, 'export { load } from "#unreviewed-definitions";'],
+      [projector, `${projectorBody}\n// unreviewed projector bytes\n`],
+    ] as const;
+
+    for (const [path, contents] of refusals) {
+      const original =
+        path === `${packageRoot}/src/runtime/package.json`
+          ? undefined
+          : await readFile(join(repo, path), "utf8");
+
+      await put(repo, path, contents);
+      const head = commit(repo);
+      const refused = readSourceImpact({ repoPath: repo, base, head });
+
+      expect(refused.headGraph.edges.some(({ consumer }) => consumer === issuer)).toBe(false);
+      expect(refused.headGraph.incompleteDependencies).toContainEqual(
+        expect.objectContaining({ path: issuer, kind: "invalid" }),
+      );
+
+      if (path === issuer) {
+        const selected = selectVerification({ repoPath: repo, base, head });
+
+        expect(selected.full).toBe(true);
+        expect(selected.fallbackReasons).toContain(
+          `invalid source dependency graph at ${issuer}: workspace head: private import "#unreviewed-definitions" from ${issuer} has no reviewed development definitions owners`,
+        );
+      }
+
+      if (original === undefined) await rm(join(repo, path));
+      else await put(repo, path, original);
+    }
+  });
+});
+
 test.each(["missing target", "ambiguous target", "duplicate owner", "fallback array"] as const)(
   "unsafe workspace exports stay full: %s",
   async (scenario) => {

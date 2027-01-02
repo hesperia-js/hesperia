@@ -123,7 +123,7 @@ test("keeps native fixture impact when Golden requires the full suite", async ()
     // and CLI startup through its Hosting and worker dependencies.
     const unresolved = new Set(
       [
-        "packages/hesperia/src/runtime/application.ts",
+        "packages/hesperia/src/runtime/development-definitions.browser.ts",
         "packages/hosting/src/native-target-host.ts",
         "packages/tooling/src/cli-startup.ts",
         "packages/tooling/src/configuration.ts",
