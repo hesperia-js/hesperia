@@ -144,8 +144,27 @@ test("selects a real fixture change or falls back for stale or unreviewed reader
     expect(result.fullSuite).toBe(false);
 
     expect(result.selectedCaseIds).toStrictEqual([
+      "blob-attribute-owner-release",
+      "blob-srcset-candidates",
+      "blob-target-document-lease",
+      "embed-native-load-callback",
+      "embed-parent-disposal",
+      "embed-permission-replacement",
+      "embed-sandbox-isolation",
+      "embed-wrapper-binding-sizing",
+      "lifecycle-effect-order-and-binding",
+      "lifecycle-query-boundary-success",
+      "lifecycle-query-error-cleanup",
+      "lifecycle-shared-stream-idle-expiry",
+      "native-event-broken-shared-once-control",
+      "native-event-capture-order",
+      "native-event-handler-identity",
+      "native-event-options-once",
+      "native-event-passive-cancellation",
+      "native-event-release-recreation",
       "native-identity-witness",
       "native-update-retains-elements",
+      "task-cancellation-late-result",
     ]);
   } finally {
     await rm(repo, { recursive: true, force: true });

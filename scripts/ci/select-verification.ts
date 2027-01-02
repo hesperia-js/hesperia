@@ -1,5 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { standaloneTestsOutsideGolden } from "./golden-reader-contracts.ts";
 import { readSourceImpact, traceImpacts } from "./source-impact.ts";
 
 const ordinaryRoots = [
@@ -233,6 +234,10 @@ export function selectVerification(options: VerificationOptions): VerificationSe
       ...impact.headGraph.opaqueConsumers,
     ]);
 
+    const outsideGolden = !options.full && !fallback.size && standaloneTestsOutsideGolden(impact);
+
+    if (outsideGolden) reasons.add("standalone test edits are outside the reviewed golden inputs");
+
     // An unresolved loader may target any tracked path. Select its consumers even when no edge
     // leads back from the changed file; relying on that missing edge would discard the uncertainty.
     for (const path of opaque) {
@@ -242,8 +247,9 @@ export function selectVerification(options: VerificationOptions): VerificationSe
         const owner = testOwner(affected.path) ?? productionOwner(affected.path);
 
         if (owner) {
-          addOwners(owner, `opaque consumer ${path} can read changed tracked inputs`);
           owned = true;
+          if (owner.golden && outsideGolden) continue;
+          addOwners(owner, `opaque consumer ${path} can read changed tracked inputs`);
         }
       }
 
