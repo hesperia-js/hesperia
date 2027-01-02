@@ -1139,6 +1139,13 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
   const errors: Error[] = [];
 
   try {
+    await context.addInitScript(() => {
+      Object.defineProperty(window, Symbol.for("hesperia.q15.return-command"), {
+        configurable: true,
+        value: "installed-q15-return",
+      });
+    });
+
     const page = await context.newPage();
 
     page.on("pageerror", (error) => errors.push(error));
@@ -1211,6 +1218,30 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
             : undefined;
         };
         const logical = readLogical();
+        const commandKey = Symbol.for("hesperia.q15.return-command");
+        const snapshotKey = Symbol.for("hesperia.q15.return-snapshot");
+        const readObservation = () => {
+          const descriptor = Object.getOwnPropertyDescriptor(window, snapshotKey);
+
+          return descriptor && Object.hasOwn(descriptor, "value")
+            ? (descriptor.value as {
+                mode: "navigation" | "history";
+                rows: readonly object[];
+                capped: boolean;
+              })
+            : undefined;
+        };
+        const adapterMode = readObservation()?.mode ?? null;
+        const retainedAuthorState: unknown = adapterMode === "history" ? history.state : undefined;
+        const arm = (part: "away" | "return") =>
+          Object.defineProperty(window, commandKey, {
+            configurable: true,
+            value: [part, logical?.tracker ?? "", logical?.id ?? ""].join("\n"),
+          });
+        let fallbackAuthorState: "same" | "different" | "not-comparable" | "unobserved" =
+          "unobserved";
+        const primitive = (value: unknown): boolean =>
+          value === null || (typeof value !== "object" && typeof value !== "function");
         const signals: {
           kind: string;
           canIntercept?: boolean;
@@ -1218,6 +1249,21 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
           error?: string;
         }[] = [];
         const observe = (event: Event) => {
+          if (
+            adapterMode === "history" &&
+            fallbackAuthorState === "unobserved" &&
+            event instanceof PopStateEvent
+          ) {
+            const delivered: unknown = event.state;
+
+            fallbackAuthorState =
+              primitive(retainedAuthorState) && primitive(delivered)
+                ? Object.is(retainedAuthorState, delivered)
+                  ? "same"
+                  : "different"
+                : "not-comparable";
+          }
+
           if (signals.length === 12) return;
 
           if (event.type === "navigate") {
@@ -1246,8 +1292,12 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
         };
         const events = ["navigate", "currententrychange", "navigatesuccess", "navigateerror"];
 
+        arm("away");
+
         return {
           start() {
+            arm("return");
+
             for (const event of events) navigation?.addEventListener(event, observe);
 
             window.addEventListener("popstate", observe);
@@ -1256,12 +1306,20 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
             for (const event of events) navigation?.removeEventListener(event, observe);
 
             window.removeEventListener("popstate", observe);
+
+            Reflect.deleteProperty(window, commandKey);
+            Reflect.deleteProperty(window, snapshotKey);
           },
           snapshot() {
             const current = readLogical();
+            const observation = readObservation();
 
             return {
               navigationAvailable: navigation !== undefined,
+              adapterMode,
+              trace: observation?.rows ?? null,
+              traceCapped: observation?.capped ?? false,
+              fallbackAuthorState: adapterMode === "history" ? fallbackAuthorState : null,
               sameDocument: owner.ownerDocument === document,
               sameLogicalEntry:
                 current && logical
