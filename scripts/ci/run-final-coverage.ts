@@ -809,7 +809,7 @@ export function ordinaryCoverageProgress(
   const cancellationRecord =
     /^HESPERIA_CREATOR_CANCEL_V1 (readyAttempt=[01] etx=(?:throw|one|absent|short) watchError=[01] deadline=[01] receipt=(?:absent|foreign|match) signal=(?:missing|seen|none) result=[01] failure=[01] cli=(?:absent|130|1|other) cliSettlement=(?:natural-130|natural-1|natural-other|signal-int|signal-other|rejected|direct-unobserved|unavailable) out=[01] err=[01] wrapper=(?:rejected|ok|other) terminal=(?:rejected|ok|other) closed=[01] handle=[01] closeError=[01] finish=[01] errors=(?:[0-9]|1[0-9]))$/u;
   const cancellationDetail =
-    /^HESPERIA_CREATOR_CANCEL_V([23]) (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))(?: (consoleInput=(?:unknown|absent|processed|unprocessed)))?$/u;
+    /^HESPERIA_CREATOR_CANCEL_V([234]) (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))(?: (consoleInput=(?:unknown|absent|processed|unprocessed)))?(?: (cliInterrupt=(?:unknown|observed-order-unknown|before-fallback-exit)))?$/u;
   const cancellationTitle =
     "cancels an explicit Elysia JSON install after the local postinstall starts";
   const cancellationFile = "tests/tooling/create-hesperia.test.ts";
@@ -1076,13 +1076,19 @@ export function ordinaryCoverageProgress(
         ) {
           const detail = cancellationDetail.exec(line);
           const consoleInput = detail?.[4];
+          const cliInterrupt = detail?.[5];
+          const versionMatches =
+            detail === null ||
+            (detail[1] === "2"
+              ? consoleInput === undefined && cliInterrupt === undefined
+              : consoleInput !== undefined && (detail[1] === "4") === (cliInterrupt !== undefined));
           const candidate = cancellationRecord.exec(
             detail ? "HESPERIA_CREATOR_CANCEL_V1 " + detail[2] : line,
           )?.[1];
 
           if (
             candidate !== undefined &&
-            (!detail || (detail[1] === "3") === (consoleInput !== undefined)) &&
+            versionMatches &&
             (candidate.includes("receipt=match ") ||
               /receipt=(?:foreign|absent) signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0 /u.test(
                 candidate,
@@ -1127,19 +1133,29 @@ export function ordinaryCoverageProgress(
                 consoleInput === undefined ||
                 consoleInput === "consoleInput=unknown" ||
                 candidate.includes("receipt=match ");
+              const interruptMatches =
+                cliInterrupt === undefined ||
+                cliInterrupt === "cliInterrupt=unknown" ||
+                (candidate.includes("receipt=match ") &&
+                  candidate.includes("cliSettlement=natural-") &&
+                  resultMatches &&
+                  (cliInterrupt !== "cliInterrupt=before-fallback-exit" ||
+                    evidence.endsWith("fallback=saw-etx")));
 
               if (
                 signalsMatch &&
                 receiptMatches &&
                 outcomeMatches &&
                 fallbackMatches &&
-                consoleMatches
+                consoleMatches &&
+                interruptMatches
               ) {
                 creatorCancellation =
                   candidate +
                   " " +
                   evidence +
-                  (consoleInput === undefined ? "" : " " + consoleInput);
+                  (consoleInput === undefined ? "" : " " + consoleInput) +
+                  (cliInterrupt === undefined ? "" : " " + cliInterrupt);
               }
             }
           }

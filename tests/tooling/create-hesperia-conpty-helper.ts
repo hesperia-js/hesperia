@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { readFileSync, watch, writeFileSync, writeSync } from "node:fs";
+import { existsSync, readFileSync, watch, writeFileSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
@@ -38,6 +38,7 @@ interface CreatorConptyConfig {
 }
 
 type CreatorConsoleInput = "unknown" | "absent" | "processed" | "unprocessed";
+type CreatorCliInterrupt = "unknown" | "observed-order-unknown" | "before-fallback-exit";
 
 interface CreatorConptyReceipt {
   readonly wrapperPid: number;
@@ -266,6 +267,11 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
 
   delete env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS;
   delete env.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS;
+  delete env.HESPERIA_CREATOR_TEST_CONPTY_NONCE;
+
+  if (config.captureConsoleInput && config.wrapperNonce && config.adapterPath) {
+    env.HESPERIA_CREATOR_TEST_CONPTY_NONCE = config.wrapperNonce;
+  }
 
   if (process.env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS !== undefined) {
     env.BUN_OPTIONS = process.env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS;
@@ -398,6 +404,118 @@ function creatorFallback(readyPath: string, etxRecorded: boolean): string {
   }
 
   return "unknown";
+}
+
+function privateRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+  return value as Record<string, unknown>;
+}
+
+function processId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export function classifyCreatorCliInterrupt(input: {
+  readonly invocation: string;
+  readonly nonce: string;
+  readonly wrapperPid: number;
+  readonly exitCode: number;
+  readonly runId: string;
+  readonly fallback: string;
+  readonly parent: unknown;
+  readonly callback: unknown;
+  readonly sample: unknown;
+  readonly ambiguous: boolean;
+}): CreatorCliInterrupt {
+  const parent = privateRecord(input.parent);
+  const callback = privateRecord(input.callback);
+
+  if (
+    input.ambiguous ||
+    !parent ||
+    parent.invocationId !== input.invocation ||
+    parent.wrapperNonce !== input.nonce ||
+    parent.parentPid !== input.wrapperPid ||
+    parent.runId !== input.runId ||
+    parent.command !== "admitted" ||
+    parent.inherited !== true ||
+    parent.exitCode !== input.exitCode ||
+    !processId(parent.childPid) ||
+    parent.childPid === input.wrapperPid ||
+    !callback ||
+    Object.keys(callback).length !== 5 ||
+    callback.signal !== "SIGINT" ||
+    callback.nonce !== input.nonce ||
+    callback.pid !== parent.childPid ||
+    callback.parentPid !== input.wrapperPid ||
+    !processId(callback.installerPid) ||
+    callback.installerPid === callback.pid ||
+    callback.installerPid === callback.parentPid
+  ) {
+    return "unknown";
+  }
+
+  if (input.sample === undefined) return "observed-order-unknown";
+
+  const sample = privateRecord(input.sample);
+
+  return input.fallback === "saw-etx" &&
+    sample &&
+    Object.keys(sample).length === 5 &&
+    Object.entries(callback).every(
+      ([key, value]) => Object.hasOwn(sample, key) && sample[key] === value,
+    )
+    ? "before-fallback-exit"
+    : "unknown";
+}
+
+function readCreatorCliInterrupt(
+  readyPath: string,
+  profile: string | undefined,
+  runId: string | undefined,
+  nonce: string | undefined,
+  matched: CreatorConptyReceipt | undefined,
+  fallback: string,
+): CreatorCliInterrupt {
+  const invocation = matched?.checkedInvocation;
+  const exitCode = matched?.result?.exitCode;
+
+  if (
+    !matched ||
+    !profile ||
+    !runId ||
+    !nonce ||
+    !invocation ||
+    typeof exitCode !== "number" ||
+    !/^creator-cli-[1-9][0-9]*-[0-9a-f-]{36}$/u.test(invocation)
+  ) {
+    return "unknown";
+  }
+
+  try {
+    const samplePath = readyPath + ".fallback-interrupt";
+    const sample = existsSync(samplePath)
+      ? JSON.parse(readFileSync(samplePath, "utf8"))
+      : undefined;
+
+    return classifyCreatorCliInterrupt({
+      invocation,
+      nonce,
+      wrapperPid: matched.wrapperPid,
+      exitCode,
+      runId,
+      fallback,
+      parent: JSON.parse(
+        readFileSync(join(dirname(profile), "creator-parents", invocation + ".json"), "utf8"),
+      ),
+      callback: JSON.parse(readFileSync(readyPath + ".cli-interrupt", "utf8")),
+      sample,
+      ambiguous: existsSync(readyPath + ".cli-interrupt-invalid"),
+    });
+  } catch {
+    return "unknown";
+  }
 }
 
 export async function runCreatorWithConpty(input: {
@@ -676,8 +794,17 @@ export async function runCreatorWithConpty(input: {
           : signal > 9
             ? "many"
             : signal;
+      const fallback = creatorFallback(input.readyPath, etxRecorded);
+      const cliInterrupt = readCreatorCliInterrupt(
+        input.readyPath,
+        profile,
+        input.env.HESPERIA_COVERAGE_RUN_ID,
+        wrapperNonce,
+        matched,
+        fallback,
+      );
       const fields = [
-        "HESPERIA_CREATOR_CANCEL_V3",
+        "HESPERIA_CREATOR_CANCEL_V4",
         "readyAttempt=" + Number(etxAttempted),
         "etx=" + etx,
         "watchError=" + Number(readyWatchError !== undefined),
@@ -701,13 +828,14 @@ export async function runCreatorWithConpty(input: {
         "errors=" + transportFailures.length,
         "signals=" + count,
         creatorCancellationOutcome(result, resolve(input.cwd, input.args[0] ?? ".")),
-        "fallback=" + creatorFallback(input.readyPath, etxRecorded),
+        "fallback=" + fallback,
         "consoleInput=" +
           (consoleInput === "absent" ||
           consoleInput === "processed" ||
           consoleInput === "unprocessed"
             ? consoleInput
             : "unknown"),
+        "cliInterrupt=" + cliInterrupt,
       ];
 
       writeSync(2, fields.join(" ") + "\n");

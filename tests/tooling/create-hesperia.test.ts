@@ -472,10 +472,13 @@ function hasPublicCreatorRetirement(stdout: string): boolean {
   }
 }
 
-function creatorLocalInstallerPreloadSource(): string {
+function creatorLocalInstallerPreloadSource(observeConptyInterrupt = false): string {
   return [
     'import { readFileSync, writeFileSync } from "node:fs";',
-    'import { join } from "node:path";',
+    observeConptyInterrupt
+      ? 'import { dirname, isAbsolute, join, resolve } from "node:path";'
+      : 'import { join } from "node:path";',
+    ...(observeConptyInterrupt ? creatorConptyInterruptPreload() : []),
     "const originalSpawn = Bun.spawn;",
     "Bun.spawn = (command, options = {}) => {",
     '  if (Array.isArray(command) && command[0] === process.execPath && command[1] === "install") {',
@@ -495,10 +498,65 @@ function creatorLocalInstallerPreloadSource(): string {
     '    manifest.scripts = { ...manifest.scripts, postinstall: installExecutable + " postinstall.mjs" };',
     '    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\\n");',
     '    writeFileSync(join(options.cwd, "postinstall.mjs"), postinstallSource);',
+    ...(observeConptyInterrupt
+      ? [
+          "    const child = originalSpawn(command, options);",
+          "    if (observeInterrupt && command.length === 2 && options.cwd === destination) {",
+          "      installerPid = child.pid;",
+          "      installerSpawns += 1;",
+          "      if (installerSpawns > 1) invalidateInterrupt();",
+          "    }",
+          "    return child;",
+        ]
+      : []),
     "  }",
     "  return originalSpawn(command, options);",
     "};",
   ].join("\n");
+}
+
+function creatorConptyInterruptPreload(): string[] {
+  return [
+    "const nonce = process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE;",
+    "const ready = process.env.HESPERIA_CREATOR_TEST_READY_PATH;",
+    "const [,, destination, hostFlag, host, jsonFlag] = process.argv;",
+    'const observeInterrupt = process.platform === "win32" &&',
+    '  typeof nonce === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nonce) &&',
+    '  typeof destination === "string" && isAbsolute(destination) &&',
+    '  ready === join(dirname(destination), "postinstall-ready") &&',
+    "  process.argv.length === 6 &&",
+    '  hostFlag === "--host" && host === "elysia" && jsonFlag === "--json" &&',
+    '  resolve(process.argv[1] || "") === ' + JSON.stringify(creator) + ";",
+    "let installerPid;",
+    "let installerSpawns = 0;",
+    "let matchedAborts = 0;",
+    "function invalidateInterrupt() {",
+    '  try { writeFileSync(ready + ".cli-interrupt-invalid", "", { flag: "wx" }); } catch {}',
+    "}",
+    "if (observeInterrupt) {",
+    "  const originalAbort = AbortController.prototype.abort;",
+    "  AbortController.prototype.abort = function (...args) {",
+    "    const result = Reflect.apply(originalAbort, this, args);",
+    "    try {",
+    "      const reason = args[0];",
+    '      if (installerSpawns === 1 && reason instanceof Error && reason.name === "SIGINT" &&',
+    '          reason.message === "Creation cancelled." && this.signal.reason === reason) {',
+    "        matchedAborts += 1;",
+    "        if (matchedAborts > 1) invalidateInterrupt();",
+    "        else {",
+    '          writeFileSync(ready + ".cli-interrupt", JSON.stringify({',
+    '            nonce, pid: process.pid, parentPid: process.ppid, installerPid, signal: "SIGINT",',
+    '          }), { flag: "wx" });',
+    "        }",
+    "      }",
+    "    } catch {",
+    "      // The actual abort has already run. Refuse incomplete or duplicate evidence.",
+    "      invalidateInterrupt();",
+    "    }",
+    "    return result;",
+    "  };",
+    "}",
+  ];
 }
 
 function creatorReadySignalPreloadSource(): string {
@@ -893,6 +951,20 @@ test("cancels an explicit Elysia JSON install after the local postinstall starts
               "  } catch {",
               "    // Keep the original exit even if the observation cannot be recorded.",
               "  }",
+              '  if (fallback === "saw-etx" && process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE) {',
+              "    try {",
+              '      const marker = readFileSync(ready + ".cli-interrupt", "utf8");',
+              "      if (marker.length <= 512) {",
+              "        const sample = JSON.parse(marker);",
+              '        if (sample?.signal === "SIGINT" &&',
+              "            sample.nonce === process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE) {",
+              '          writeFileSync(ready + ".fallback-interrupt", marker, { flag: "wx" });',
+              "        }",
+              "      }",
+              "    } catch {",
+              "      // A read or write failure supplies no ordering evidence.",
+              "    }",
+              "  }",
             ]
           : []),
         "  process.exit(9);",
@@ -901,7 +973,7 @@ test("cancels an explicit Elysia JSON install after the local postinstall starts
 
       await writeFile(
         preload,
-        creatorLocalInstallerPreloadSource() +
+        creatorLocalInstallerPreloadSource(useWindowsConpty) +
           (useWindowsConpty ? "" : "\n" + creatorReadySignalPreloadSource()),
       );
 

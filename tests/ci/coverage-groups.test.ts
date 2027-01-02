@@ -25,6 +25,7 @@ import {
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
 import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
+import { classifyCreatorCliInterrupt } from "../tooling/create-hesperia-conpty-helper.ts";
 
 const temporaryRoots: string[] = [];
 const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
@@ -588,6 +589,64 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
   ]);
 });
 
+test("Creator ConPTY interrupt evidence binds the checked CLI and fallback sample", () => {
+  const nonce = "527de90a-b2c6-447d-8180-9ea929dac5d3";
+  const invocation = "creator-cli-1-ac194038-ff37-4b97-80b8-a1c97f112183";
+  const parent = {
+    invocationId: invocation,
+    wrapperNonce: nonce,
+    runId: "12345",
+    parentPid: 10,
+    childPid: 20,
+    command: "admitted",
+    inherited: true,
+    exitCode: 1,
+  };
+  const callback = { nonce, parentPid: 10, pid: 20, installerPid: 30, signal: "SIGINT" };
+  const input = {
+    invocation,
+    nonce,
+    runId: "12345",
+    wrapperPid: 10,
+    exitCode: 1,
+    fallback: "saw-etx",
+    parent,
+    callback,
+    sample: { ...callback },
+    ambiguous: false,
+  };
+
+  expect(classifyCreatorCliInterrupt(input)).toBe("before-fallback-exit");
+  expect(classifyCreatorCliInterrupt({ ...input, sample: undefined })).toBe(
+    "observed-order-unknown",
+  );
+
+  for (const refusal of [
+    { callback: undefined, sample: undefined },
+    { callback: null },
+    { callback: { ...callback, signal: "SIGTERM" } },
+    { callback: { ...callback, nonce: invocation } },
+    { callback: { ...callback, pid: 21 } },
+    { callback: { ...callback, parentPid: 11 } },
+    { callback: { ...callback, installerPid: 20 } },
+    { callback: { ...callback, raw: "unapproved" } },
+    { parent: { ...parent, invocationId: nonce } },
+    { parent: { ...parent, runId: "54321" } },
+    { parent: { ...parent, command: "metadata" } },
+    { parent: { ...parent, inherited: false } },
+    { parent: { ...parent, exitCode: 130 } },
+    { parent: { ...parent, parentPid: 11 } },
+    { sample: null },
+    { sample: { ...callback, installerPid: 31 } },
+    { sample: { ...callback, pid: 21 } },
+    { sample: { ...callback, nonce: invocation } },
+    { ambiguous: true },
+    { fallback: "fired" },
+  ]) {
+    expect(classifyCreatorCliInterrupt({ ...input, ...refusal })).toBe("unknown");
+  }
+});
+
 function creatorCancellationFixture() {
   const creator = "tests/tooling/create-hesperia.test.ts";
   const title = "cancels an explicit Elysia JSON install after the local postinstall starts";
@@ -714,6 +773,29 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
     ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V3 ".length));
   }
 
+  const v4 = (record: string, cliInterrupt: string) =>
+    v3(record, "processed")
+      .replace("HESPERIA_CREATOR_CANCEL_V3", "HESPERIA_CREATOR_CANCEL_V4")
+      .replace("\r\n", " cliInterrupt=" + cliInterrupt + "\r\n");
+
+  for (const example of [
+    v4(extended, "before-fallback-exit"),
+    v4(unclassified, "observed-order-unknown"),
+    v4(refused, "unknown"),
+    v4(noReceipt, "unknown").replace("consoleInput=processed", "consoleInput=unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length));
+  }
+
   const foreign = marker
     .replace(
       "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
@@ -747,6 +829,33 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
   }
 
   for (const body of [
+    start + v4(extended, "unknown cliInterrupt=before-fallback-exit") + failure,
+    start + v4(extended, "secret") + failure,
+    start + v4(extended, "unknown").replace(" consoleInput=processed", "") + failure,
+    start + v4(extended, "unknown").replace(" cliInterrupt=unknown", "") + failure,
+    start + v4(extended, "unknown").replace("CANCEL_V4", "CANCEL_V3") + failure,
+    start +
+      v4(extended, "before-fallback-exit").replace("fallback=saw-etx", "fallback=fired") +
+      failure,
+    start +
+      v4(extended, "observed-order-unknown").replace("natural-1", "direct-unobserved") +
+      failure,
+    start +
+      v4(noReceipt, "before-fallback-exit").replace(
+        "consoleInput=processed",
+        "consoleInput=unknown",
+      ) +
+      failure,
+    start +
+      v4(noReceipt, "observed-order-unknown")
+        .replace("receipt=absent", "receipt=foreign")
+        .replace("consoleInput=processed", "consoleInput=unknown") +
+      failure,
+    start + v4(refused, "observed-order-unknown") + failure,
+    start + v4(extended, "unknown") + v4(extended, "before-fallback-exit") + failure,
+    start + v4(extended, "before-fallback-exit") + failure.replace("starts", "starts early"),
+    start.replace(creator, ordinaryTestPath) + v4(extended, "before-fallback-exit") + failure,
+    start + "(pass) unexpected\n" + v4(extended, "before-fallback-exit") + failure,
     start + v3(extended, "arbitrary") + failure,
     start + v3(extended, "processed consoleInput=unknown") + failure,
     start + v3(extended, "processed").replace(" consoleInput=processed", "") + failure,
@@ -842,7 +951,11 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
     expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
   }
 
-  for (const input of [bytes, encoder.encode(start + v3(extended, "processed") + failure)]) {
+  for (const input of [
+    bytes,
+    encoder.encode(start + v3(extended, "processed") + failure),
+    encoder.encode(start + v4(extended, "before-fallback-exit") + failure),
+  ]) {
     const wrongStream = collectOrdinaryProgress([creator]);
 
     expect(
