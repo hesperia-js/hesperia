@@ -86,7 +86,7 @@ build, and browser diagnostics. Compiler and CI shards run without downloading
 browsers. The golden inventory tests in CI list cases without launching an
 engine. A new browser launch in either root needs the corresponding setup.
 
-[File timings](../.github/test-timings.json) are rounded milliseconds from the
+[File timings](../.github/test-timings.json) for these three roots are rounded milliseconds from the
 passing tests in [Windows job 153175441642](https://github.com/hesperia-js/hesperia/actions/runs/49724305751/job/153175441642).
 Bun discovers the files in each selected root and uses these weights to balance
 them. New files run even without a timing entry. To refresh the weights, run
@@ -136,6 +136,11 @@ the installed behavior tests against those exact archives. Tests whose contract
 requires deliberately changing an archive or building a fixture retain their
 separate local preparation. Linked-package checks retain their module-identity
 contract alongside the installed candidate checks.
+
+Each package job runs the files in two isolated Bun workers. Both workers use
+the same validated candidate, browser versions and scheduling profiles. Package
+weights use elapsed milliseconds per file from [Windows job 160524014332](https://github.com/hesperia-js/hesperia/actions/runs/51919705281/job/160524014332).
+Bun discovers new tests even when they have no timing entry.
 
 When the editor gate is selected, the build job also prepares an `editor-candidate`
 artifact. The Windows editor job installs that exact VSIX and the same run's npm

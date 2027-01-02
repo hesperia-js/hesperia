@@ -119,6 +119,22 @@
     "tests/ci/selection-safety.test.ts": 10032,
     "tests/ci/test-editor-package-linux.test.ts": 4,
     "tests/ci/verify-aeolia-inputs.test.ts": 10,
-    "tests/ci/workflow-gates.test.ts": 2751
+    "tests/ci/workflow-gates.test.ts": 2751,
+    "tests/package/analyze-project-installed.test.ts": 9601,
+    "tests/package/assets-installed.test.ts": 16335,
+    "tests/package/check-installed.test.ts": 24967,
+    "tests/package/contents.test.ts": 1833,
+    "tests/package/create-hesperia-installed.test.ts": 60554,
+    "tests/package/embed-installed.test.ts": 41358,
+    "tests/package/env.test.ts": 354,
+    "tests/package/eslint-fix-report-installed.test.ts": 12536,
+    "tests/package/graphql-installed-runtime.test.ts": 21231,
+    "tests/package/grpc-installed-runtime.test.ts": 11154,
+    "tests/package/hosting-installed-http.test.ts": 1975,
+    "tests/package/hosting-installed.test.ts": 7113,
+    "tests/package/installed.test.ts": 20204,
+    "tests/package/linked-browser.test.ts": 16245,
+    "tests/package/scheduling.test.ts": 33599,
+    "tests/package/styling-installed.test.ts": 29899
   }
 }
