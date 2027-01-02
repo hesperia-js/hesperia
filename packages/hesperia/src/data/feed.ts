@@ -1,4 +1,4 @@
-import { Fault, project, signal, subscribe, type Projection, type Readable } from "aeolia";
+import { Fault, project, Signal, signal, subscribe, type Projection, type Readable } from "aeolia";
 import type { AccumulatePolicy, ReducePolicy, StreamStore, StreamStatus } from "aeolia";
 import { RenderFault, type Owner, reportFault } from "../runtime/owner.ts";
 import { isNonNullObject } from "../utils.ts";
@@ -55,11 +55,17 @@ export function createFeed<T, V = T>(
   });
   const sourceCell = signal<StreamStore<T> | undefined>(undefined, { label: "feed:source" });
   let source: StreamStore<T> | undefined;
+  let snapshots: WeakSet<object> | undefined;
+  let historyTracked = false;
   const projectedValue =
     policy === undefined
       ? undefined
       : signal<V>(policy.kind === "reduce" ? policy.initial : ([] as unknown as V), {
           label: "feed:value",
+          // An observer can check for each change without reading the value again.
+          [Signal.subtle.watched]() {
+            historyTracked = true;
+          },
         });
   const projectionFailure =
     policy === undefined
@@ -153,18 +159,38 @@ export function createFeed<T, V = T>(
         if (!(Number.isFinite(policy.max) && policy.max >= 1 && Number.isInteger(policy.max)))
           throw new Fault("contract", ["max"]);
 
+        const initial = resumeValue as unknown as T[];
+
         projection = project(source, {
           kind: "reduce",
-          initial: resumeValue as unknown as readonly T[],
-          step: (current: readonly T[], item: T): readonly T[] => {
-            if (current.length >= policy.max) {
-              if ((policy.onOverflow ?? "fail") === "fail")
-                throw new Error("Aeolia projection accumulation exceeded max");
+          initial,
+          step: (current: T[], item: T): T[] => {
+            const active = projection;
+            const full = current.length >= policy.max;
 
-              return [...current.slice(1), item];
+            if (full && (policy.onOverflow ?? "fail") === "fail")
+              throw new Error("Aeolia projection accumulation exceeded max");
+
+            // Policy getters can close, reset or replace the projection during this step.
+            // Never mutate the reset seed or an array that a reader could still hold.
+            if (
+              !historyTracked &&
+              !snapshots?.has(current) &&
+              current !== initial &&
+              active !== undefined &&
+              active === projection &&
+              active.status.peek() === "open" &&
+              active.value.peek() === current &&
+              projectedValue!.peek() === current
+            ) {
+              if (full) current.shift();
+
+              current.push(item);
+
+              return current;
             }
 
-            return [...current, item];
+            return full ? [...current.slice(1), item] : [...current, item];
           },
         }) as unknown as Projection<V>;
       }
@@ -253,7 +279,18 @@ export function createFeed<T, V = T>(
       return currentSource === undefined ? undefined : currentSource.value.get();
     });
 
-  const projectedRead: Accessor<V> = () => read(() => projectedValue!.get());
+  const projectedRead: Accessor<V> = () =>
+    read(() => {
+      const value = projectedValue!.get();
+
+      // Tracked readers can retain the underlying signal through introspectSources.
+      if (!historyTracked) {
+        if (Signal.subtle.currentComputed() !== null) historyTracked = true;
+        else if (isNonNullObject(value)) (snapshots ??= new WeakSet()).add(value);
+      }
+
+      return value;
+    });
 
   const pending: Accessor<boolean> = () => read(() => sourceCell.get()?.pending.get() ?? false);
 
