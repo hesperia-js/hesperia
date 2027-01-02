@@ -9488,6 +9488,33 @@ if (!anyAdmissionRequested) {
   );
 }
 
+const installedQueryReadiness =
+  /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
+
+function readInstalledQueryStartupState(
+  listener: Pick<ReturnType<typeof Bun.spawn>, "pid" | "exitCode" | "signalCode">,
+  stdout: Pick<ProcessOutputCapture, "partial" | "progress">,
+  stderr: Pick<ProcessOutputCapture, "partial" | "progress">,
+) {
+  const phases = [
+    ...stderr
+      .partial()
+      .matchAll(
+        /^Query startup phase (imports-ready|prepare|publish|read-capture|verify-capture|create-host|bind-listener)\r?(?=\n)/gmu,
+      ),
+  ];
+
+  return {
+    pid: listener.pid,
+    phase: phases.at(-1)?.[1] ?? "unobserved",
+    readyMarkerSeen: installedQueryReadiness.test(stdout.partial()),
+    exitCode: listener.exitCode,
+    signalCode: listener.signalCode,
+    stdout: stdout.progress,
+    stderr: stderr.progress,
+  };
+}
+
 async function runInstalledDataResume(mode: boolean | "channel") {
   const observed = mode === true;
   const channel = mode === "channel";
@@ -9593,6 +9620,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   await copyTestFile(join(workspace, driverName), driver);
   await assertNoLocalNodeModules(application);
 
+  const startupStarted = performance.now();
   const listener = Bun.spawn([process.execPath, driver, application], {
     cwd: application,
     stdin: "pipe",
@@ -9608,12 +9636,30 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 
   const readiness = channel
     ? /^\{"kind":"channel-resume-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu
-    : /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
+    : installedQueryReadiness;
   const failures: unknown[] = [];
   let browser: Browser | undefined;
   let verification: Promise<void> | undefined;
   let browserClosing: Promise<void> | undefined;
   let stdinClosing: Promise<number> | undefined;
+  let listenerReady = false;
+
+  const reportQueryStartup = (
+    label: "Installed Query startup" | "Installed Query startup final",
+  ) => {
+    try {
+      console.error(
+        label,
+        JSON.stringify({
+          mode: observed ? "observed" : "page",
+          elapsedMs: Math.round(performance.now() - startupStarted),
+          ...readInstalledQueryStartupState(listener, stdout, stderr),
+        }),
+      );
+    } catch {
+      // Keep the original failure and cleanup independent of reporting.
+    }
+  };
 
   try {
     const { output } = await waitForGuardedPromise(
@@ -9626,6 +9672,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     if (!origin) throw new Error("The installed Query listener exited before readiness");
     if (!new URL(origin).port) throw new Error("The installed Query listener has no bound port");
 
+    listenerReady = true;
     browser = await chromium.launch({
       ...browserLaunchOptions("chromium"),
       timeout: Math.max(1, Math.min(20_000, deadlineAt - Date.now())),
@@ -9640,6 +9687,8 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     );
   } catch (cause) {
     failures.push(cause);
+
+    if (!channel && !listenerReady) reportQueryStartup("Installed Query startup");
   }
 
   try {
@@ -9710,21 +9759,25 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   if (failures.length > 0) {
     let message = "Installed Bun/Hono Query result verification failed";
 
-    try {
-      const detail = stderr.partial();
+    if (!channel && !listenerReady) {
+      reportQueryStartup("Installed Query startup final");
+    } else {
+      try {
+        const detail = stderr.partial();
 
-      message += "\n" + stdout.partial() + "\n" + detail;
+        message += "\n" + stdout.partial() + "\n" + detail;
 
-      // Bun can print just the nested failures and omit the aggregate message.
-      if (detail)
-        console.error(
-          "Installed Bun/Hono Query listener stderr",
-          JSON.stringify(
-            detail.length <= 8192 ? detail : detail.slice(0, 4096) + "…" + detail.slice(-4096),
-          ),
-        );
-    } catch {
-      // A reporting failure must not replace the listener or cleanup failures.
+        // Bun can print just the nested failures and omit the aggregate message.
+        if (detail)
+          console.error(
+            "Installed Bun/Hono Query listener stderr",
+            JSON.stringify(
+              detail.length <= 8192 ? detail : detail.slice(0, 4096) + "…" + detail.slice(-4096),
+            ),
+          );
+      } catch {
+        // A reporting failure must not replace the listener or cleanup failures.
+      }
     }
 
     throw new AggregateError(failures, message, { cause: failures[0] });
@@ -9732,6 +9785,57 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 }
 
 if (!anyAdmissionRequested) {
+  test("packed Query startup evidence distinguishes readiness and exit", () => {
+    const capture = (text: string, readerSettled: boolean) => ({
+      partial: () => text,
+      progress: { bytes: Buffer.byteLength(text), readerSettled },
+    });
+    const prefix = "Query startup phase imports-ready\r\nQuery startup phase prepare\r\n";
+    const readiness = '{"kind":"q15-listener","origin":"http://127.0.0.1:32123"}\n';
+    const listener = { pid: 12, exitCode: null, signalCode: null };
+    const pending = capture("Query output before readiness", false);
+    const partial = capture(prefix + "Query startup phase publish", false);
+
+    expect(readInstalledQueryStartupState(listener, pending, partial)).toStrictEqual({
+      pid: 12,
+      phase: "prepare",
+      readyMarkerSeen: false,
+      exitCode: null,
+      signalCode: null,
+      stdout: pending.progress,
+      stderr: partial.progress,
+    });
+
+    const closed = { pid: 12, exitCode: 1, signalCode: null };
+    const drained = capture("Unrelated child output", true);
+    const failed = capture(prefix + "Query startup phase user-data\n", true);
+
+    expect(readInstalledQueryStartupState(closed, drained, failed)).toStrictEqual({
+      pid: 12,
+      phase: "prepare",
+      readyMarkerSeen: false,
+      exitCode: 1,
+      signalCode: null,
+      stdout: drained.progress,
+      stderr: failed.progress,
+    });
+
+    const ready = capture(readiness, true);
+    const bound = capture(prefix + "Query startup phase bind-listener\n", true);
+
+    const completed = { ...listener, exitCode: 0 };
+
+    expect(readInstalledQueryStartupState(completed, ready, bound)).toStrictEqual({
+      pid: 12,
+      phase: "bind-listener",
+      readyMarkerSeen: true,
+      exitCode: 0,
+      signalCode: null,
+      stdout: ready.progress,
+      stderr: bound.progress,
+    });
+  });
+
   test(
     "packed Bun Hono resumes a scoped Channel through its mounted Page",
     () => runInstalledDataResume("channel"),
