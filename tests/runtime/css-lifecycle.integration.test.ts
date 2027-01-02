@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { mount } from "../../packages/hesperia/src/runtime/dom.ts";
+import { createRuntimeRoot, mount } from "../../packages/hesperia/src/runtime/dom.ts";
+import { Owner } from "../../packages/hesperia/src/runtime/owner.ts";
+import { createInternalStyleRuntime } from "../../packages/hesperia/src/runtime/style.ts";
 import {
   compositionIds,
   compiledStylePlan,
@@ -17,8 +19,8 @@ afterEach(() => {
   for (const window of windows.splice(0)) window.close();
 });
 
-function fixture(): CssLifecycleFixture {
-  const created = createCssLifecycleFixture();
+function fixture(plan = compiledStylePlan()): CssLifecycleFixture {
+  const created = createCssLifecycleFixture(plan);
 
   windows.push(created.window);
 
@@ -98,6 +100,36 @@ test("shared prepared CSS stays inactive until mounted owners activate it", asyn
   expect(link.parentNode).toBeNull();
 });
 
+test("each ordered CSS group enables only its own link for the same owner style", async () => {
+  const current = fixture({
+    ...compiledStylePlan(),
+    entries: [
+      { entryId: entryIds.red, closure: [styleIds.red, styleIds.blue] },
+      { entryId: entryIds.blue, closure: [styleIds.blue, styleIds.red] },
+    ],
+    compositions: [],
+  });
+  const first = current.makeComponent("first", ownerIds.red, entryIds.red);
+  const second = current.makeComponent("second", ownerIds.red, entryIds.blue);
+  const left = mount(container(current.document), first.definition, {});
+  const right = mount(container(current.document), second.definition, {});
+  const links = current.links();
+
+  for (const link of links) current.completeLoad(link);
+
+  await Promise.all([left.settled(), right.settled()]);
+
+  expect(links.map(current.mediaText)).toStrictEqual(["all", "not all", "not all", "all"]);
+
+  left.dispose();
+
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all", "not all", "all"]);
+
+  right.dispose();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
 test("parent and child style references suspend once, resume, and release with their Owners", async () => {
   const current = fixture();
   const target = container(current.document);
@@ -146,6 +178,53 @@ test("parent and child style references suspend once, resume, and release with t
   expect(faults).toStrictEqual([]);
 
   app.dispose();
+
+  expect(current.links()).toHaveLength(0);
+});
+
+test("activating a building root includes its committed child but excludes other roots", async () => {
+  const current = fixture();
+  const parent = createRuntimeRoot(container(current.document));
+  const child = new Owner(parent.context, parent.owner, "child");
+  const other = createRuntimeRoot(container(current.document));
+  const preload = current.runtime.preloadEntry(entryIds.red, current.head);
+  const link = current.link(styleIds.red, "r1");
+
+  current.completeLoad(link);
+
+  const lease = await preload;
+
+  current.runtime.bindStyles(child, ownerIds.redChild);
+
+  child.commit();
+
+  current.runtime.bindStyles(other.owner, ownerIds.red);
+
+  lease.activate(other.owner);
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.activate(parent.owner);
+
+  expect(current.mediaText(link)).toBe("all");
+
+  child.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  other.owner.commit();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  parent.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  other.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.release();
 
   expect(current.links()).toHaveLength(0);
 });
@@ -245,6 +324,83 @@ test("a failed multi-vector revision preserves old active bytes after another ve
   app.dispose();
 
   blueLease.release();
+});
+
+test("a revision moves every group sharing style IDs in its own head, including late leases", async () => {
+  const current = fixture();
+  const other = fixture();
+  const { runtime } = current;
+  const target = container(current.document);
+  const component = current.makeComponent("red");
+  const app = mount(target, component.definition, {});
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  await app.settled();
+
+  const first = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const preload = runtime.preloadEntry(entryIds.red, other.head);
+
+  other.completeLoad(other.link(styleIds.red, "r1"));
+
+  const foreign = await preload;
+  const update = runtime.prepareRevision(compiledStylePlan("r2", "r1"), other.head);
+  const foreignLink = other.link(styleIds.red, "r2");
+
+  other.completeLoad(foreignLink);
+
+  (await update).publish();
+
+  const pending = runtime.preloadEntry(entryIds.red, current.head);
+  const second = current.link(styleIds.red, "r2");
+
+  current.completeLoad(second);
+
+  const early = await pending;
+  const revision = runtime.prepareRevision(compiledStylePlan("r3", "r1"), current.head);
+  const next = current.link(styleIds.red, "r3");
+  const late = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+
+  expect(current.links().length).toBe(3);
+
+  expect(current.mediaText(original)).toBe("all");
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  current.completeLoad(next);
+
+  (await revision).publish();
+
+  expect(current.links().length).toBe(1);
+
+  expect(next.isConnected).toBe(true);
+
+  expect(current.mediaText(next)).toBe("all");
+
+  expect(target.querySelector("button")).toBe(component.nodes[0]!);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  app.dispose();
+
+  first.release();
+
+  early.release();
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  expect(next.isConnected).toBe(true);
+
+  late.release();
+
+  expect(current.links()).toHaveLength(0);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  foreign.release();
+
+  expect(other.links()).toHaveLength(0);
 });
 
 test("publishing a revision staged before a new active vector fails without changing either root", async () => {
@@ -420,3 +576,417 @@ test("retiring one document head releases only its groups and permits same-root 
 
   expect(otherBlue.parentNode).toBeNull();
 });
+
+test("preparing the same CSS after failure and release installs fresh links", async () => {
+  const current = fixture();
+  const prepare = () => current.runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const failed = prepare();
+  const first = current.link(styleIds.red, "r1");
+
+  current.failLoad(first);
+
+  await expect(failed).rejects.toMatchObject({ kind: "stylesheet-load" });
+
+  expect(first.parentNode).toBeNull();
+
+  const retry = prepare();
+  const shared = prepare();
+  const second = current.link(styleIds.red, "r1");
+
+  expect(second).not.toBe(first);
+
+  current.completeLoad(second);
+
+  (await retry).release();
+
+  expect(second.parentNode).toBe(current.head);
+
+  (await shared).release();
+
+  expect(second.parentNode).toBeNull();
+
+  const next = prepare();
+  const third = current.link(styleIds.red, "r1");
+
+  expect(third).not.toBe(second);
+
+  current.completeLoad(third);
+
+  (await next).release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("preloading a stylesheet respects changes to authored link attributes", async () => {
+  const current = fixture();
+  const plan = compiledStylePlan();
+  const link = { rel: "stylesheet", title: "first" };
+  const revision = await current.runtime.prepareRevision(
+    { ...plan, assets: plan.assets.map((asset) => ({ ...asset, link })) },
+    current.head,
+  );
+
+  revision.publish();
+
+  const first = current.runtime.preloadEntry(entryIds.red, current.head);
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  const lease = await first;
+
+  link.title = "second";
+
+  const second = current.runtime.preloadEntry(entryIds.red, current.head);
+  const links = current.links();
+
+  expect(links.map((node) => node.title)).toStrictEqual(["first", "second"]);
+
+  current.completeLoad(links[1]!);
+
+  (await second).release();
+
+  expect(current.links()).toStrictEqual([original]);
+
+  lease.release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("a warmed direct target selects a fresh leaf without activating it before commit", async () => {
+  const current = fixture();
+  const { owner } = createRuntimeRoot(container(current.document));
+
+  current.runtime.bindStyles(owner, ownerIds.red);
+  const cold = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+  const link = current.link(styleIds.red, "r1");
+
+  expect(cold.ready).toBe(false);
+  expect(() => cold.activate(owner)).toThrow(
+    "A stylesheet group can be activated only after it is ready in the current head",
+  );
+  current.completeLoad(link);
+  await cold.settled;
+  const warm = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+
+  expect(warm.ready).toBe(true);
+  expect(current.links()).toStrictEqual([link]);
+  warm.activate(owner);
+  expect(current.mediaText(link)).toBe("not all");
+  owner.commit();
+  expect(current.mediaText(link)).toBe("all");
+
+  await owner.dispose();
+  expect(current.mediaText(link)).toBe("not all");
+  cold.release();
+  expect(current.links()).toStrictEqual([link]);
+  warm.release();
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("warming two plans with the same vector does not trade their physical stylesheets", async () => {
+  const plan = compiledStylePlan();
+  const current = fixture(plan);
+  const other = createInternalStyleRuntime({
+    ...plan,
+    assets: plan.assets.map((asset) => ({ ...asset, href: "/other" + asset.href })),
+  });
+  const first = current.runtime.preloadEntry(entryIds.red, current.head);
+  const second = other.preloadEntry(entryIds.red, current.head);
+  const links = current.links();
+
+  expect(links.map((link) => link.getAttribute("href"))).toStrictEqual([
+    "/css/red-r1.css",
+    "/other/css/red-r1.css",
+  ]);
+  for (const link of links) current.completeLoad(link);
+  const [one, two] = await Promise.all([first, second]);
+  const warmOne = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+  const warmTwo = other.prepareDirectTarget(entryIds.red, current.head);
+
+  expect([warmOne.ready, warmTwo.ready]).toStrictEqual([true, true]);
+  expect(current.links()).toStrictEqual(links);
+  one.release();
+  warmOne.release();
+  expect(current.links()).toStrictEqual([links[1]!]);
+  two.release();
+  expect(current.links()).toStrictEqual([links[1]!]);
+  warmTwo.release();
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("a disabled authored stylesheet uses the link fallback without re-enabling it", async () => {
+  const plan = compiledStylePlan();
+  const current = fixture({
+    ...plan,
+    assets: [
+      { ...plan.assets[0]!, link: { rel: "stylesheet", media: "print", disabled: true } },
+      plan.assets[1]!,
+    ],
+  });
+  const { owner } = createRuntimeRoot(container(current.document));
+
+  current.runtime.bindStyles(owner, ownerIds.red);
+  owner.commit();
+  const prepared = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+  const link = current.link(styleIds.red, "r1");
+
+  current.completeLoad(link);
+  await prepared.settled;
+  expect(link.disabled).toBe(true);
+  Object.defineProperty(link, "sheet", { configurable: true, value: null });
+  const warm = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+
+  expect(warm.ready).toBe(true);
+  expect(current.links()).toStrictEqual([link]);
+  warm.activate(owner);
+  expect(link.media).toBe("print");
+  expect(link.disabled).toBe(true);
+
+  await owner.dispose();
+  expect(link.media).toBe("not all");
+  expect(link.disabled).toBe(true);
+  warm.release();
+  expect(current.links()).toStrictEqual([link]);
+  prepared.release();
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("a returning media getter cannot select CSS for a disposed root on first activation", async () => {
+  const plan = compiledStylePlan();
+  const styles = [styleIds.red, styleIds.blue];
+  let onRead: (() => void) | undefined;
+  const link = {
+    rel: "stylesheet",
+    get media() {
+      onRead?.();
+
+      return "print";
+    },
+  };
+  const current = fixture({
+    ...plan,
+    assets: [plan.assets[0]!, { ...plan.assets[1]!, link }],
+    owners: [{ ownerId: ownerIds.red, styles }],
+    entries: [{ entryId: entryIds.red, closure: styles }],
+    compositions: [],
+  });
+  const { runtime, head } = current;
+  const root = createRuntimeRoot(container(current.document)).owner;
+  const observer = createRuntimeRoot(container(current.document)).owner;
+
+  for (const owner of [root, observer]) {
+    runtime.bindStyles(owner, ownerIds.red);
+    owner.commit();
+  }
+
+  const preparation = runtime.preloadEntry(entryIds.red, head);
+  const links = current.links();
+
+  for (const stylesheet of links) current.completeLoad(stylesheet);
+
+  const lease = await preparation;
+  const observations: string[][] = [];
+
+  onRead = () => {
+    observations.push(links.map(current.mediaText));
+    root.disposeSync();
+  };
+
+  expect(() => lease.activate(root)).toThrow("is no longer active");
+  expect(root.state).toBe("destroyed");
+  expect(observations).toStrictEqual([["not all", "not all"]]);
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+  onRead = undefined;
+  lease.activate(observer);
+
+  expect(links.map(current.mediaText)).toStrictEqual(["all", "print"]);
+
+  await observer.dispose();
+
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+  lease.release();
+
+  expect(current.links()).toHaveLength(0);
+});
+
+test.each(["rollback", "peer handoff"] as const)(
+  "a failed second media write supports %s",
+  async (action) => {
+    const styles = [styleIds.red, styleIds.blue];
+    const current = fixture({
+      ...compiledStylePlan(),
+      owners: [
+        { ownerId: ownerIds.red, styles },
+        { ownerId: ownerIds.blue, styles: [styleIds.blue] },
+      ],
+      entries: [{ entryId: entryIds.red, closure: styles }],
+      compositions: [],
+    });
+    const root = createRuntimeRoot(container(current.document)).owner;
+
+    const peer = createRuntimeRoot(container(current.document)).owner;
+
+    current.runtime.bindStyles(peer, ownerIds.blue);
+    peer.commit();
+    current.runtime.bindStyles(root, ownerIds.red);
+    root.commit();
+
+    const preparation = current.runtime.preloadEntry(entryIds.red, current.head);
+    const links = current.links();
+
+    for (const stylesheet of links) current.completeLoad(stylesheet);
+
+    const lease = await preparation;
+    const failure = new Error("second stylesheet write failed");
+    const media = links[1]!.sheet!.media;
+    const observed: string[] = [];
+    let armed = true;
+    let value = media.mediaText;
+
+    Object.defineProperty(media, "mediaText", {
+      configurable: true,
+      get() {
+        return value;
+      },
+      set(next: string) {
+        value = next;
+        observed.push(current.mediaText(links[0]!));
+
+        if (armed && next === "all") {
+          armed = false;
+
+          if (action === "peer handoff") lease.activate(peer);
+
+          throw failure;
+        }
+      },
+    });
+
+    let caught: unknown;
+
+    try {
+      lease.activate(root);
+    } catch (cause) {
+      caught = cause;
+    }
+
+    expect(caught).toBe(failure);
+    expect(observed).toStrictEqual(["all", "all"]);
+
+    if (action === "peer handoff") {
+      expect(links.map(current.mediaText)).toStrictEqual(["not all", "all"]);
+      lease.activate(peer);
+      expect(links.map(current.mediaText)).toStrictEqual(["not all", "all"]);
+    }
+
+    await peer.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+    Object.defineProperty(media, "mediaText", { value, writable: true });
+    lease.activate(root);
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "all"]);
+
+    await root.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+    lease.release();
+    expect(current.links()).toHaveLength(0);
+  },
+);
+
+test.each(["incoming", "outgoing"] as const)(
+  "a failing %s revision write retains the old selection and permits a fresh retry",
+  async (phase) => {
+    const current = fixture();
+    const target = container(current.document);
+    const component = current.makeComponent("red");
+    const app = mount(target, component.definition, {});
+    const original = current.link(styleIds.red, "r1");
+
+    current.completeLoad(original);
+    await app.settled();
+    expect(current.mediaText(original)).toBe("all");
+    const pending = current.runtime.prepareRevision(compiledStylePlan("r2"), current.head);
+    const incoming = current.link(styleIds.red, "r2");
+
+    current.completeLoad(incoming);
+    const revision = await pending;
+
+    expect(current.mediaText(incoming)).toBe("not all");
+    const media = (phase === "incoming" ? incoming : original).sheet!.media;
+    const descriptor = Object.getOwnPropertyDescriptor(media, "mediaText")!;
+    const expected = new Error("revision fallback media write failed");
+    let value = media.mediaText;
+    const duringFailure: string[][] = [];
+
+    Object.defineProperty(media, "mediaText", {
+      configurable: true,
+      get() {
+        return value;
+      },
+      set(next: string) {
+        value = next;
+
+        if (next === (phase === "incoming" ? "all" : "not all")) {
+          duringFailure.push([current.mediaText(original), current.mediaText(incoming)]);
+
+          throw expected;
+        }
+      },
+    });
+
+    try {
+      let caught: unknown;
+
+      try {
+        revision.publish();
+      } catch (cause) {
+        caught = cause;
+      }
+
+      expect(caught).toBe(expected);
+      expect(duringFailure).toStrictEqual([[phase === "incoming" ? "all" : "not all", "all"]]);
+      expect(current.mediaText(original)).toBe("all");
+      expect(current.mediaText(incoming)).toBe("not all");
+      expect(current.links()).toStrictEqual([original]);
+      expect(target.querySelector("button")).toBe(component.nodes[0]!);
+      const direct = current.runtime.prepareDirectTarget(entryIds.red, current.head);
+
+      try {
+        expect(direct.ready).toBe(true);
+        expect(current.links()).toStrictEqual([original]);
+      } finally {
+        direct.release();
+      }
+
+      expect(() => revision.publish()).toThrow("no longer current");
+
+      Object.defineProperty(media, "mediaText", descriptor);
+
+      const retry = current.runtime.prepareRevision(compiledStylePlan("r2"), current.head);
+      const replacement = current.link(styleIds.red, "r2");
+
+      expect(replacement === incoming).toBe(false);
+      expect(current.mediaText(original)).toBe("all");
+      current.completeLoad(replacement);
+
+      const prepared = await retry;
+
+      try {
+        prepared.publish();
+
+        expect(current.links()).toStrictEqual([replacement]);
+        expect(current.mediaText(replacement)).toBe("all");
+        expect(target.querySelector("button") === component.nodes[0]).toBe(true);
+      } finally {
+        prepared.release();
+      }
+    } finally {
+      Object.defineProperty(media, "mediaText", descriptor);
+      revision.release();
+      await app.dispose();
+    }
+  },
+);

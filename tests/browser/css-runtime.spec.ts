@@ -5,71 +5,7 @@ import {
   type BrowserCssCoveragePageOwnerId,
 } from "../../scripts/ci/browser-css-coverage-contract.ts";
 
-type CssRuntimeHarness = {
-  mountDirect(target: Element, name: string): void;
-
-  mountBlue(target: Element, name: string): void;
-
-  mountConditional(target: Element, name: string, includeChild: boolean): void;
-
-  mountOrdered(target: Element, name: string, reversed: boolean): Promise<void>;
-
-  mountNested(target: Element, name: string): void;
-
-  exerciseRootReleaseBound(name: string): Promise<{
-    readonly initialRegistrations: number;
-    readonly afterSwitches: number;
-    readonly afterHeadRetirement: number;
-    readonly afterReactivation: number;
-    readonly redMediaBeforeDispose: string | null;
-    readonly redMediaAfterDispose: string | null;
-  }>;
-
-  replaceHeadThenDispose(name: string): {
-    readonly faultCount: number;
-    readonly oldHeadLinkCount: number;
-  };
-
-  mountDocument(): void;
-
-  settle(name: string): Promise<"resolved" | "rejected">;
-
-  dispose(name: string): void;
-
-  disposeAll(): void;
-
-  settleFailed(name: string): Promise<{ readonly sameFault: boolean; readonly kind?: string }>;
-
-  suspendNested(): void;
-
-  resumeNested(): void;
-
-  startRevisionSupersession(): Promise<{ readonly status: string; readonly kind?: string }>;
-
-  publishSupersedingRevision(): Promise<void>;
-
-  retainRevisionPreload(): Promise<void>;
-
-  releaseRevisionPreload(): void;
-
-  prepareRevisionWithLateBlue(): Promise<{ readonly status: string; readonly kind?: string }>;
-
-  failRevision(): Promise<{ readonly status: string; readonly kind?: string }>;
-
-  preloadOriginalDocumentHead(): Promise<void>;
-
-  snapshot(): {
-    readonly effects: readonly string[];
-    readonly faults: readonly { readonly name: string; readonly kind?: string }[];
-    readonly unhandled: readonly string[];
-    readonly directButtons: readonly HTMLButtonElement[];
-    readonly documentSnapshot?: { readonly display: string; readonly color: string };
-    readonly oldHeadDetached: boolean;
-    readonly oldHeadLeaseCount: number;
-    readonly leaseCount: number;
-    readonly validLeaseMembership: boolean;
-  };
-};
+import type { CssRuntimeHarness } from "./fixtures/css-runtime.fixture.mts";
 
 declare global {
   interface Window {
@@ -997,6 +933,46 @@ test("revision publish fails closed when a new vector is retained after staging"
   ).toBe("rgb(0, 0, 220)");
 
   await page.evaluate(() => window.__cssRuntimeHarness.disposeAll());
+});
+
+test("CSS publish reactivates the same retained sheet through captured media accessors", async ({
+  page,
+}) => {
+  await openFixture(page);
+
+  const result = await page.evaluate(() =>
+    window.__cssRuntimeHarness.publishRetainedWithShadowedMedia(),
+  );
+
+  expect(result.before).toMatchObject({
+    sameLink: true,
+    sameSheet: true,
+    sameNode: true,
+    liveMedia: "not all",
+    color: "rgb(220, 0, 0)",
+  });
+  expect(result.published).toStrictEqual({
+    sameLink: true,
+    sameSheet: true,
+    sameNode: true,
+    reflected: result.before.reflected,
+    liveMedia: "all",
+    color: "rgb(0, 180, 0)",
+  });
+  expect(result.peerOnly).toStrictEqual({
+    sameSheet: true,
+    liveMedia: "all",
+    color: "rgb(0, 180, 0)",
+  });
+  expect(result.probes).toStrictEqual(["own get", "own set", "prototype set"]);
+  expect(result.intercepted).toBe(0);
+  expect(result.oldLinkDetached).toBe(true);
+  expect(result.firstDetached).toBe(true);
+  expect(result.peerDetached).toBe(true);
+  expect(result.remainingLinks).toBe(0);
+  expect(result.effects).toStrictEqual(["retained-revision:first-target"]);
+  expect(result.faults).toStrictEqual([]);
+  expect(result.unhandled).toStrictEqual([]);
 });
 
 test("a failed CSS-only revision leaves old styles, native nodes, and local state active", async ({
