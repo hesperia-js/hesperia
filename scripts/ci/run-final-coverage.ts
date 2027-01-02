@@ -809,7 +809,7 @@ export function ordinaryCoverageProgress(
   const cancellationRecord =
     /^HESPERIA_CREATOR_CANCEL_V1 (readyAttempt=[01] etx=(?:throw|one|absent|short) watchError=[01] deadline=[01] receipt=(?:absent|foreign|match) signal=(?:missing|seen|none) result=[01] failure=[01] cli=(?:absent|130|1|other) cliSettlement=(?:natural-130|natural-1|natural-other|signal-int|signal-other|rejected|direct-unobserved|unavailable) out=[01] err=[01] wrapper=(?:rejected|ok|other) terminal=(?:rejected|ok|other) closed=[01] handle=[01] closeError=[01] finish=[01] errors=(?:[0-9]|1[0-9]))$/u;
   const cancellationDetail =
-    /^HESPERIA_CREATOR_CANCEL_V2 (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))$/u;
+    /^HESPERIA_CREATOR_CANCEL_V([23]) (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))(?: (consoleInput=(?:unknown|absent|processed|unprocessed)))?$/u;
   const cancellationTitle =
     "cancels an explicit Elysia JSON install after the local postinstall starts";
   const cancellationFile = "tests/tooling/create-hesperia.test.ts";
@@ -1075,12 +1075,14 @@ export function ordinaryCoverageProgress(
           size + 1 <= 512
         ) {
           const detail = cancellationDetail.exec(line);
+          const consoleInput = detail?.[4];
           const candidate = cancellationRecord.exec(
-            detail ? "HESPERIA_CREATOR_CANCEL_V1 " + detail[1] : line,
+            detail ? "HESPERIA_CREATOR_CANCEL_V1 " + detail[2] : line,
           )?.[1];
 
           if (
             candidate !== undefined &&
+            (!detail || (detail[1] === "3") === (consoleInput !== undefined)) &&
             (candidate.includes("receipt=match ") ||
               /receipt=(?:foreign|absent) signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0 /u.test(
                 candidate,
@@ -1089,7 +1091,7 @@ export function ordinaryCoverageProgress(
             if (!detail) {
               creatorCancellation = candidate;
             } else {
-              const evidence = detail[2]!;
+              const evidence = detail[3]!;
               const signalsMatch =
                 (candidate.includes("signal=missing ") &&
                   evidence.startsWith("signals=unknown ")) ||
@@ -1121,8 +1123,23 @@ export function ordinaryCoverageProgress(
                 !evidence.endsWith("fallback=saw-etx") ||
                 candidate.startsWith("readyAttempt=1 etx=one ");
 
-              if (signalsMatch && receiptMatches && outcomeMatches && fallbackMatches) {
-                creatorCancellation = candidate + " " + evidence;
+              const consoleMatches =
+                consoleInput === undefined ||
+                consoleInput === "consoleInput=unknown" ||
+                candidate.includes("receipt=match ");
+
+              if (
+                signalsMatch &&
+                receiptMatches &&
+                outcomeMatches &&
+                fallbackMatches &&
+                consoleMatches
+              ) {
+                creatorCancellation =
+                  candidate +
+                  " " +
+                  evidence +
+                  (consoleInput === undefined ? "" : " " + consoleInput);
               }
             }
           }

@@ -34,11 +34,15 @@ interface CreatorConptyConfig {
   readonly adapterPath?: string;
   readonly wrapperNonce?: string;
   readonly receiptPath: string;
+  readonly captureConsoleInput?: boolean;
 }
+
+type CreatorConsoleInput = "unknown" | "absent" | "processed" | "unprocessed";
 
 interface CreatorConptyReceipt {
   readonly wrapperPid: number;
   readonly wrapperSignals: number;
+  readonly consoleInput?: CreatorConsoleInput;
   readonly checkedInvocation?: string;
   readonly cliSettlement?: CreatorCliSettlement | "direct-unobserved" | "unavailable";
   readonly result?: CreatorCommandResult;
@@ -209,6 +213,37 @@ async function runCreatorDirectly(
   };
 }
 
+async function observeCreatorConsoleInput(): Promise<CreatorConsoleInput> {
+  if (process.platform !== "win32") return "unknown";
+
+  try {
+    const { dlopen, ptr } = await import("bun:ffi");
+
+    const library = dlopen("kernel32.dll", {
+      GetStdHandle: { args: ["u32"], returns: "ptr" },
+      GetConsoleMode: { args: ["ptr", "ptr"], returns: "i32" },
+    });
+
+    try {
+      const stdInputHandle = 0xffff_fff6;
+      const enableProcessedInput = 0x0001;
+      const input = library.symbols.GetStdHandle(stdInputHandle);
+
+      if (input === null) return "absent";
+
+      const mode = new Uint32Array(1);
+
+      if (!library.symbols.GetConsoleMode(input, ptr(mode))) return "unknown";
+
+      return (mode[0]! & enableProcessedInput) === 0 ? "unprocessed" : "processed";
+    } finally {
+      library.close();
+    }
+  } catch {
+    return "unknown";
+  }
+}
+
 async function runCreatorWrapper(configPath: string): Promise<void> {
   const config = JSON.parse(await readFile(configPath, "utf8")) as CreatorConptyConfig;
   let wrapperSignals = 0;
@@ -220,6 +255,9 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
   };
 
   process.on("SIGINT", onInterrupt);
+
+  // Observe the wrapper's input before the CLI starts, without changing the console.
+  const consoleInput = config.captureConsoleInput ? await observeCreatorConsoleInput() : undefined;
   let result: CreatorCommandResult | undefined;
   let checkedInvocation: string | undefined;
   let failure: string | undefined;
@@ -273,6 +311,7 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
   const receipt: CreatorConptyReceipt = {
     wrapperPid: process.pid,
     wrapperSignals,
+    ...(consoleInput === undefined ? {} : { consoleInput }),
     cliSettlement,
     ...(checkedInvocation === undefined ? {} : { checkedInvocation }),
     ...(result === undefined ? { failure } : { result }),
@@ -386,7 +425,14 @@ export async function runCreatorWithConpty(input: {
 
   const profile = input.env.HESPERIA_COVERAGE_CREATOR_CLI_PROFILE;
   const wrapperNonce = adapterPath && profile ? randomUUID() : undefined;
+  const observeCancellation =
+    process.platform === "win32" &&
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.HESPERIA_COVERAGE_CONTEXT === "coverage-runner" &&
+    process.env.HESPERIA_COVERAGE_OWNER_ID === "bun-tests" &&
+    process.env.HESPERIA_COVERAGE_WORKER_CAPTURE === undefined;
   const config: CreatorConptyConfig = {
+    ...(observeCancellation ? { captureConsoleInput: true } : {}),
     ...(wrapperNonce === undefined ? {} : { wrapperNonce }),
     cwd: input.cwd,
     entryPath: input.entryPath,
@@ -600,15 +646,10 @@ export async function runCreatorWithConpty(input: {
     transportFailures.push(new Error("Creator ConPTY wrapper did not observe Ctrl+C."));
   }
 
-  if (
-    process.platform === "win32" &&
-    process.env.GITHUB_ACTIONS === "true" &&
-    process.env.HESPERIA_COVERAGE_CONTEXT === "coverage-runner" &&
-    process.env.HESPERIA_COVERAGE_OWNER_ID === "bun-tests" &&
-    process.env.HESPERIA_COVERAGE_WORKER_CAPTURE === undefined
-  ) {
+  if (observeCancellation) {
     try {
       const matched = receipt?.wrapperPid === wrapperProcess.pid ? receipt : undefined;
+      const consoleInput = matched?.consoleInput;
       const result = matched?.result;
       const exit = result?.exitCode;
       const stderr = typeof result?.stderr === "string" ? result.stderr : "";
@@ -636,7 +677,7 @@ export async function runCreatorWithConpty(input: {
             ? "many"
             : signal;
       const fields = [
-        "HESPERIA_CREATOR_CANCEL_V2",
+        "HESPERIA_CREATOR_CANCEL_V3",
         "readyAttempt=" + Number(etxAttempted),
         "etx=" + etx,
         "watchError=" + Number(readyWatchError !== undefined),
@@ -661,6 +702,12 @@ export async function runCreatorWithConpty(input: {
         "signals=" + count,
         creatorCancellationOutcome(result, resolve(input.cwd, input.args[0] ?? ".")),
         "fallback=" + creatorFallback(input.readyPath, etxRecorded),
+        "consoleInput=" +
+          (consoleInput === "absent" ||
+          consoleInput === "processed" ||
+          consoleInput === "unprocessed"
+            ? consoleInput
+            : "unknown"),
       ];
 
       writeSync(2, fields.join(" ") + "\n");

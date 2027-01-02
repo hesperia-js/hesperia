@@ -689,6 +689,31 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
     ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V2 ".length));
   }
 
+  const v3 = (record: string, consoleInput: string) =>
+    record
+      .replace("HESPERIA_CREATOR_CANCEL_V2", "HESPERIA_CREATOR_CANCEL_V3")
+      .replace("\r\n", " consoleInput=" + consoleInput + "\r\n");
+
+  for (const example of [
+    v3(extended, "processed"),
+    v3(extended, "unprocessed"),
+    v3(refused, "absent"),
+    v3(refused, "unknown"),
+    v3(noReceipt, "unknown"),
+    v3(noReceipt.replace("receipt=absent", "receipt=foreign"), "unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V3 ".length));
+  }
+
   const foreign = marker
     .replace(
       "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
@@ -722,6 +747,14 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
   }
 
   for (const body of [
+    start + v3(extended, "arbitrary") + failure,
+    start + v3(extended, "processed consoleInput=unknown") + failure,
+    start + v3(extended, "processed").replace(" consoleInput=processed", "") + failure,
+    start + v3(extended, "processed").replace("CANCEL_V3", "CANCEL_V2") + failure,
+    start + v3(noReceipt, "processed") + failure,
+    start + v3(noReceipt.replace("receipt=absent", "receipt=foreign"), "unprocessed") + failure,
+    start + v3(extended, "processed") + failure.replace("starts", "starts early"),
+    start.replace(creator, ordinaryTestPath) + v3(extended, "processed") + failure,
     start + unclassified.replace("cli=1 ", "cli=130 ") + failure,
     start + unclassified.replace("natural-1", "natural-130") + failure,
     start + unclassified.replace("natural-1", "natural-other") + failure,
@@ -809,12 +842,16 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
     expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
   }
 
-  const wrongStream = collectOrdinaryProgress([creator]);
+  for (const input of [bytes, encoder.encode(start + v3(extended, "processed") + failure)]) {
+    const wrongStream = collectOrdinaryProgress([creator]);
 
-  await readObservedBytes((stream) => wrongStream.observe(stream, "stdout"), bytes, 17);
-  expect(wrongStream.observations().some((row) => row.creatorCancellation !== undefined)).toBe(
-    false,
-  );
+    expect(
+      await readObservedBytes((stream) => wrongStream.observe(stream, "stdout"), input, 17),
+    ).toEqual(input);
+    expect(wrongStream.observations().some((row) => row.creatorCancellation !== undefined)).toBe(
+      false,
+    );
+  }
 
   const split = collectOrdinaryProgress([creator]);
 
