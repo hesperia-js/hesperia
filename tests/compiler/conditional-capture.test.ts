@@ -457,6 +457,239 @@ test("same-session render pairs retain positioned Feed calls and exclude ordinar
   }
 });
 
+test("generated resumption shares each dormant Mutation between its handler and reactive reads", async () => {
+  const filename = "app.tsx";
+  const apiFilename = "dormant-mutation-api.ts";
+  const renderIdentity = "dormant-mutation";
+  const apiSource = [
+    'import { createGraph, createMutation, defineContract } from "aeolia";',
+    'import { withAeolia } from "hesperia/aeolia";',
+    "export const starts: string[] = [];",
+    "export const started = Promise.withResolvers<void>();",
+    "export const release = Promise.withResolvers<string>();",
+    "export const completed = Promise.withResolvers<void>();",
+    "const save = createMutation({",
+    '  name: "save",',
+    "  run: (input: string) => {",
+    "    starts.push(input);",
+    "    started.resolve();",
+    "    return release.promise;",
+    "  },",
+    "  affects: [],",
+    "});",
+    'const contract = defineContract({ namespace: "dormant-mutation", operations: { save } });',
+    "export const graph = createGraph({ contract });",
+    "export const api = withAeolia(graph, contract);",
+  ].join("\n");
+  const source = [
+    'import { api, completed } from "./dormant-mutation-api";',
+    "export let componentRuns = 0;",
+    "export default function App() {",
+    "  componentRuns++;",
+    "  const first = api.save();",
+    "  const second = api.save();",
+    "  return <html><head></head><body>",
+    '    <output id="first-status">{first.status()}</output>',
+    '    <output id="first-value">{first.value() ?? "unset"}</output>',
+    '    <output id="second-status">{second.status()}</output>',
+    '    <button id="save" on:click={async () => { await first.run("client"); completed.resolve(); }}>Save</button>',
+    "  </body></html>;",
+    "}",
+  ].join("\n");
+  const root = resolve(import.meta.dir, "../..");
+  const generatedRoot = join(root, ".hesperia");
+
+  await mkdir(generatedRoot, { recursive: true });
+  const directory = await mkdtemp(join(generatedRoot, "dormant-mutation-"));
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+  let application: Awaited<ReturnType<typeof resumeServerTree>> | undefined;
+  const window = new Window();
+  const rejected = new Window();
+
+  try {
+    session = await openCheckingProject(
+      [
+        { filename, source },
+        { filename: apiFilename, source: apiSource },
+      ],
+      { root, documentShell: true },
+    );
+
+    expect(session.result.diagnostics).toStrictEqual([]);
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const pair = checkedRenderPair(server, resume);
+    const page = pair?.modules.find((module) => module.filename === filename);
+    const plan = page?.renderPlan.components.find((item) => item.name === "App");
+    const descriptorName = resume.modules.get(filename)?.resumeExports?.descriptors;
+
+    if (!plan || !descriptorName)
+      throw new Error("The dormant Mutation page has no exact checked pair");
+
+    const captures = plan.continuations
+      .flatMap((item) => item.captures)
+      .filter((capture) => capture.mutationTask);
+
+    expect(captures.map((capture) => capture.name).sort()).toStrictEqual(["first", "second"]);
+    expect(new Set(captures.map((capture) => capture.mutationTask!.useId)).size).toBe(2);
+    expect(captures.map((capture) => capture.mutationTask!.memberName)).toStrictEqual([
+      "save",
+      "save",
+    ]);
+    const loadPair = async (target: "server" | "resume", result: typeof server) => {
+      const api = result.modules.get(apiFilename);
+      const page = result.modules.get(filename);
+
+      if (!api || !page) throw new Error("The dormant Mutation pair did not emit its inputs");
+
+      const output = join(directory, target);
+
+      await mkdir(output);
+      await writeFile(join(output, apiFilename), api.code);
+      await writeFile(join(output, filename + ".mjs"), page.code);
+
+      return {
+        api: (await import(pathToFileURL(join(output, apiFilename)).href)) as {
+          starts: string[];
+          started: PromiseWithResolvers<void>;
+          completed: PromiseWithResolvers<void>;
+          release: PromiseWithResolvers<string>;
+        },
+        page: (await import(pathToFileURL(join(output, filename + ".mjs")).href)) as Record<
+          string,
+          unknown
+        > & {
+          default: Component<Record<string, never>>;
+          componentRuns: number;
+        },
+      };
+    };
+    const sender = await loadPair("server", server);
+    const receiver = await loadPair("resume", resume);
+    const descriptors = receiver.page[descriptorName];
+
+    if (!Array.isArray(descriptors)) throw new Error("The Mutation receiver lost its descriptors");
+
+    const dataBinding = () => ({
+      application: createDataApplication(),
+      security: () => ({ kind: "none" as const }),
+    });
+    const rendered = await renderBufferedServer({
+      identity: renderIdentity,
+      format: "document",
+      maxBoundaryCount: nativeProgressivePolicyV1.maxBoundaryCount,
+      dataBinding: dataBinding(),
+      render: (lifetime) => renderServerComponent(lifetime, sender.page.default, {}),
+    });
+
+    window.document.write(rendered.html);
+    const target = window.document.documentElement;
+    const carrier = window.document.createElement("template");
+
+    carrier.innerHTML = rendered.resumeCarrier;
+    const packet = carrier.content.querySelector("script[data-hesperia-resume]")?.textContent;
+
+    if (!target || !packet) throw new Error("The Mutation document is missing its resume carrier");
+
+    const snapshot = JSON.parse(packet) as Parameters<typeof resumeServerTree>[1];
+    const options = { dataBinding: dataBinding() };
+    const firstStatus = target.querySelector("#first-status");
+
+    expect(snapshot.graph.requiredTransfer).toBeUndefined();
+    expect(firstStatus?.textContent).toBe("idle");
+    expect(sender.page.componentRuns).toBe(1);
+    expect(sender.api.starts).toStrictEqual([]);
+
+    application = await resumeServerTree(
+      target as unknown as Element,
+      snapshot,
+      descriptors,
+      options,
+    );
+    await application.settled();
+
+    expect(receiver.page.componentRuns).toBe(0);
+    expect(receiver.api.starts).toStrictEqual([]);
+    expect(target.querySelector("#first-status")).toBe(firstStatus);
+
+    const button = target.querySelector("#save") as unknown as HTMLButtonElement;
+
+    button.click();
+    await receiver.api.started.promise;
+    await application.settled();
+
+    expect(firstStatus?.textContent).toBe("pending");
+    expect(target.querySelector("#second-status")?.textContent).toBe("idle");
+
+    receiver.api.release.resolve("saved");
+    await receiver.api.completed.promise;
+    await application.settled();
+
+    expect(firstStatus?.textContent).toBe("success");
+    expect(target.querySelector("#first-value")?.textContent).toBe("saved");
+    expect(target.querySelector("#second-status")?.textContent).toBe("idle");
+    expect(receiver.api.starts).toStrictEqual(["client"]);
+    expect(sender.api.starts).toStrictEqual([]);
+
+    const cloned = structuredClone(snapshot);
+    const objects = [...cloned.graph.objects];
+    const mutationRow = objects.find(
+      (entry) =>
+        entry.type === "object" &&
+        entry.properties.some((property) => property.key === "useId") &&
+        entry.properties.some((property) => property.key === "ownerId") &&
+        entry.properties.some((property) => property.key === "componentId"),
+    );
+
+    if (mutationRow?.type !== "object") throw new Error("Missing a checked Mutation capture row");
+
+    const properties = mutationRow.properties.map((property) => {
+      if (property.key === "ownerId") return { ...property, value: "foreign-mutation-owner" };
+
+      return property;
+    });
+
+    objects[objects.indexOf(mutationRow)] = { ...mutationRow, properties };
+    const wrongOwner = { ...cloned, graph: { ...cloned.graph, objects } };
+
+    rejected.document.write(rendered.html);
+    const foreignTarget = rejected.document.documentElement as unknown as Element;
+
+    let receiverFault: unknown;
+
+    try {
+      const invalid = await resumeServerTree(foreignTarget, wrongOwner, descriptors, {
+        dataBinding: dataBinding(),
+      });
+
+      await invalid.dispose();
+    } catch (cause) {
+      receiverFault = cause;
+    }
+
+    expect(ordinaryStructuredErrorMessages(receiverFault, "resume-source")).toContain(
+      "A Mutation capture has no exact checked receiver",
+    );
+    expect(foreignTarget.querySelector("#first-status")?.textContent).toBe("idle");
+
+    await application.dispose();
+    application = undefined;
+
+    button.click();
+    expect(receiver.api.starts).toStrictEqual(["client"]);
+  } finally {
+    try {
+      await application?.dispose();
+    } finally {
+      await session?.dispose();
+
+      window.close();
+      rejected.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+}, 45_000);
+
 test("generated server captures resume called sources without evaluating skipped arguments", async () => {
   const filename = "conditional-source-branch.tsx";
   const firstSourceUses = [

@@ -44,6 +44,9 @@ export function createTask<Input = void, Output = unknown>(
   return createTaskController<Input, Output>(owner, factory).task;
 }
 
+/** @internal Own the task's release alongside other resources of a prepared operation. */
+export type TaskReleaseRegistrar = (release: (reason: unknown, revoked?: true) => void) => void;
+
 interface TaskController<Input, Output> {
   readonly task: Task<Input, Output>;
   readonly reset: () => void;
@@ -59,10 +62,17 @@ export function createTaskController<Input, Output, Prepared>(
   factory: TaskFactory<Prepared, Output>,
   prepare: (input: Input) => Prepared,
 ): TaskController<Input, Output>;
+export function createTaskController<Input, Output>(
+  owner: Owner,
+  factory: TaskFactory<Input, Output>,
+  prepare: undefined,
+  registerRelease: TaskReleaseRegistrar | undefined,
+): TaskController<Input, Output>;
 export function createTaskController<Input, Output, Prepared = Input>(
   owner: Owner,
   factory: TaskFactory<Prepared, Output>,
   prepare?: (input: Input) => Prepared,
+  registerRelease?: TaskReleaseRegistrar,
 ): TaskController<Input, Output> {
   owner.assertActive();
 
@@ -81,9 +91,12 @@ export function createTaskController<Input, Output, Prepared = Input>(
   let nextId = 0;
   let current: Invocation | undefined;
   let disposed = false;
+  let revoked = false;
 
   const read = <T>(cell: { get(): T }): T => {
     owner.assertReadable();
+
+    if (revoked) throw new RenderFault("disposed", "Task controller was revoked");
 
     return cell.get();
   };
@@ -107,15 +120,23 @@ export function createTaskController<Input, Output, Prepared = Input>(
 
   owner.signal.addEventListener("abort", onOwnerAbort, { once: true });
 
-  owner.onRelease(() => {
+  const release = (reason: unknown, revoke?: true): void => {
+    if (disposed) return;
+
     disposed = true;
+    revoked = revoke === true;
 
     owner.signal.removeEventListener("abort", onOwnerAbort);
 
-    cancelCurrent(owner.signal.reason);
+    try {
+      cancelCurrent(reason);
+    } finally {
+      current = undefined;
+    }
+  };
 
-    current = undefined;
-  });
+  if (registerRelease) registerRelease(release);
+  else owner.onRelease(() => release(owner.signal.reason));
 
   const run: Task<Input, Output>["run"] = (input?: Input): TaskRun<Output> => {
     owner.assertActive();

@@ -61,7 +61,7 @@ import {
 import type { ActualQueryCallFacts } from "./query.ts";
 import { assertPassiveQueryObservationCohort } from "./observation.ts";
 import type { PassiveQueryObservationCohort } from "./observation.ts";
-import { createTask } from "./task.ts";
+import { createTaskController, type TaskReleaseRegistrar } from "./task.ts";
 import { currentDataBindingEnvironment, type DataBindingEnvironment } from "./environment.ts";
 import { nativeQueryRegistration, type NativeQueryProfile } from "./native-observation.ts";
 import {
@@ -239,6 +239,65 @@ export function prepareResumeQuery<T>(
   observationCohort?: PassiveQueryObservationCohort,
 ): T {
   return recordCheckedQueryCall(owner, checkedUse, constructActualCall, true, observationCohort);
+}
+
+/** One actual Mutation wrapper issued by a frozen Owner-bound contract API. @internal */
+export interface OwnerBoundMutationApiMember {
+  readonly owner: Owner;
+  readonly graph: Graph;
+  readonly definition: object;
+  readonly apiMember: () => unknown;
+  readonly constructPrepared: (registerRelease: TaskReleaseRegistrar) => unknown;
+  readonly receiver: object;
+}
+
+const ownerBoundMutationApiMembers = new WeakMap<
+  object,
+  ReadonlyMap<string, OwnerBoundMutationApiMember>
+>();
+const ownerBoundMutationTasks = new WeakMap<
+  object,
+  {
+    readonly member: OwnerBoundMutationApiMember;
+    readonly isDormant: () => boolean;
+  }
+>();
+
+/** Resolve the actual own-data Mutation member without invoking authored code. @internal */
+export function resolveOwnerBoundMutationApiMember(
+  owner: Owner,
+  receiver: unknown,
+  memberName: string,
+): OwnerBoundMutationApiMember | undefined {
+  if (!isNonNullObject(receiver)) return undefined;
+
+  const member = ownerBoundMutationApiMembers.get(receiver)?.get(memberName);
+  const descriptor = Object.getOwnPropertyDescriptor(receiver, memberName);
+
+  if (
+    member?.owner !== owner ||
+    member.receiver !== receiver ||
+    !Object.isFrozen(receiver) ||
+    !descriptor ||
+    !("value" in descriptor) ||
+    descriptor.value !== member.apiMember
+  )
+    return undefined;
+
+  return member;
+}
+
+/** Require the original unused controller from this exact Owner-bound member. @internal */
+export function assertDormantOwnerBoundMutationTask(
+  member: OwnerBoundMutationApiMember,
+  task: unknown,
+): void {
+  member.owner.assertActive();
+
+  const issued = isNonNullObject(task) ? ownerBoundMutationTasks.get(task) : undefined;
+
+  if (issued?.member !== member || !issued.isDormant())
+    throw new TypeError("Expected the original dormant Owner-bound Mutation task");
 }
 
 /** One actual Query wrapper issued by a frozen Owner-bound contract API. @internal */
@@ -1734,6 +1793,7 @@ function buildTree(
   const source = rawApi as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   const queryMembers = new Map<string, OwnerBoundQueryApiMember>();
+  const mutationMembers = new Map<string, OwnerBoundMutationApiMember>();
   const channelMembers = new Map<string, OwnerBoundChannelApiMember>();
   const positionedFeedMembers = new Map<string, OwnerBoundPositionedFeedApiMember>();
 
@@ -2083,7 +2143,11 @@ function buildTree(
 
       const policy = policies?.get(declaration);
 
-      const mutation = (mapInput?: InputProjection) => {
+      const mutation = (
+        mapInput?: InputProjection,
+        checkedMember?: OwnerBoundMutationApiMember,
+        registerRelease?: TaskReleaseRegistrar,
+      ) => {
         type Invocation = {
           readonly args: [input?: unknown, options?: MutationOptions];
           readonly record: MutationInvocation;
@@ -2100,7 +2164,7 @@ function buildTree(
           | { readonly sequence: number; readonly value: unknown | undefined }
           | undefined;
 
-        const task = createTask<Invocation, unknown>(
+        const { task } = createTaskController<Invocation, unknown>(
           owner,
           ({ signal: taskSignal }) =>
             (invocation) => {
@@ -2199,6 +2263,8 @@ function buildTree(
                 throw error;
               }
             },
+          undefined,
+          registerRelease,
         );
 
         let observedVersion = graph.resetVersion.get();
@@ -2241,7 +2307,8 @@ function buildTree(
           }
         });
 
-        owner.onRelease(stopReset);
+        if (registerRelease) registerRelease(stopReset);
+        else owner.onRelease(stopReset);
 
         const value = (): unknown | undefined => {
           const currentValue = task.value();
@@ -2308,10 +2375,43 @@ function buildTree(
           return handle;
         };
 
-        return Object.freeze({ ...task, value, run });
+        const controller = Object.freeze({ ...task, value, run });
+
+        if (checkedMember !== undefined) {
+          const context = owner.context;
+          const version = observedVersion;
+
+          ownerBoundMutationTasks.set(controller, {
+            member: checkedMember,
+            isDormant: () =>
+              sequence === 0 &&
+              owner.context === context &&
+              !owner.signal.aborted &&
+              graph.active &&
+              graph.resetVersion.peek() === version,
+          });
+          registerRelease?.(() => {
+            ownerBoundMutationTasks.delete(controller);
+          });
+        }
+
+        return controller;
       };
 
-      defineApiMember(result, property, () => mutation());
+      const apiMember = (...args: unknown[]) =>
+        mutation(undefined, args.length === 0 ? boundMember : undefined);
+      const boundMember: OwnerBoundMutationApiMember = Object.freeze({
+        owner,
+        graph,
+        definition: declaration,
+        apiMember,
+        constructPrepared: (registerRelease: TaskReleaseRegistrar) =>
+          mutation(undefined, boundMember, registerRelease),
+        receiver: result,
+      });
+
+      defineApiMember(result, property, apiMember);
+      mutationMembers.set(property, boundMember);
       operations?.set(property, (mapInput) => () => mutation(mapInput));
     } else if (isStreamDefinition(declaration)) {
       if (isChannelIncoming(declaration) || typeof member !== "function")
@@ -2443,6 +2543,7 @@ function buildTree(
   const frozenResult = Object.freeze(result);
 
   ownerBoundQueryApiMembers.set(frozenResult, queryMembers);
+  ownerBoundMutationApiMembers.set(frozenResult, mutationMembers);
   ownerBoundChannelApiMembers.set(frozenResult, channelMembers);
   ownerBoundPositionedFeedApiMembers.set(frozenResult, positionedFeedMembers);
 

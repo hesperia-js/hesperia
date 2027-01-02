@@ -84,6 +84,129 @@ export interface BrowserHistoryAdapter {
   dispose(): void;
 }
 
+type ReturnObservationValue = boolean | string | null;
+
+const returnObservationRealm: object = globalThis;
+const returnCommandKey = Symbol.for("hesperia.q15.return-command");
+const returnSnapshotKey = Symbol.for("hesperia.q15.return-snapshot");
+const returnWindows = new WeakMap<object, Window>();
+const findReturnWindow = returnWindows.get.bind(returnWindows);
+const returnSnapshots = new WeakSet<object>();
+const returnOwnDescriptor = Object.getOwnPropertyDescriptor;
+const returnHasOwn = Object.hasOwn;
+
+interface ReturnObservation {
+  readonly mode: BrowserHistoryMode;
+  readonly rows: readonly Readonly<Record<string, ReturnObservationValue>>[];
+  readonly capped: boolean;
+}
+
+interface ReturnObservationFacts {
+  readonly fields?: Readonly<Record<string, ReturnObservationValue>>;
+  readonly tracked?: Pick<HistoryEntry, "trackerId" | "id">;
+  readonly method?: readonly [object, "prepareRestore" | "restore"];
+}
+
+function ownReturnData(window: Window, key: symbol): unknown {
+  const descriptor = returnOwnDescriptor(window, key);
+
+  return descriptor && returnHasOwn(descriptor, "value") ? descriptor.value : undefined;
+}
+
+function publishReturnObservation(window: Window, value: ReturnObservation): void {
+  const snapshot = Object.freeze({ ...value, rows: Object.freeze(value.rows) });
+
+  Object.defineProperty(window, returnSnapshotKey, { configurable: true, value: snapshot });
+  returnSnapshots.add(snapshot);
+}
+
+function installReturnObservation(
+  window: Window,
+  options: BrowserHistoryAdapterOptions,
+  adapter: BrowserHistoryAdapter,
+): void {
+  if (window !== returnObservationRealm) return;
+
+  try {
+    if (ownReturnData(window, returnCommandKey) !== "installed-q15-return") return;
+
+    publishReturnObservation(window, { mode: adapter.mode, rows: [], capped: false });
+    returnWindows.set(options, window);
+    returnWindows.set(adapter, window);
+  } catch {
+    // The diagnostic does not participate in adapter installation.
+  }
+}
+
+/** @internal Bind the installed fixture's temporary observation to the Router. */
+export function bindFirstReturn(router: object, adapter: BrowserHistoryAdapter): void {
+  const window = findReturnWindow(adapter);
+
+  if (window) returnWindows.set(router, window);
+}
+
+/** @internal Record a phase for the installed fixture while its observation is armed. */
+export function recordFirstReturn(
+  receiver: object,
+  phase: string,
+  describe?: () => ReturnObservationFacts,
+): void {
+  const window = findReturnWindow(receiver);
+
+  if (!window) return;
+
+  try {
+    const command = ownReturnData(window, returnCommandKey);
+
+    if (typeof command !== "string" || command.length > 96) return;
+
+    const [part, tracker, id] = command.split("\n");
+
+    if (part !== "away" && part !== "return") return;
+
+    const snapshot = ownReturnData(window, returnSnapshotKey);
+
+    if (typeof snapshot !== "object" || snapshot === null || !returnSnapshots.has(snapshot)) return;
+
+    const previous = snapshot as ReturnObservation;
+
+    if (previous.rows.length === 32) {
+      if (!previous.capped) publishReturnObservation(window, { ...previous, capped: true });
+
+      return;
+    }
+
+    const { fields, tracked, method } = describe?.() ?? {};
+    const descriptor = method ? returnOwnDescriptor(method[0], method[1]) : undefined;
+    const row = Object.freeze({
+      part,
+      phase,
+      ...fields,
+      ...(method
+        ? {
+            ownMethod: !descriptor
+              ? "missing-own"
+              : !returnHasOwn(descriptor, "value")
+                ? "accessor"
+                : typeof descriptor.value === "function"
+                  ? "data-function"
+                  : "non-function",
+          }
+        : {}),
+      ...(tracked
+        ? {
+            sameExpectedId: id ? String(tracked.id) === id : null,
+            sameExpectedTracker: tracker ? tracked.trackerId === tracker : null,
+          }
+        : {}),
+    });
+
+    publishReturnObservation(window, { ...previous, rows: [...previous.rows, row] });
+  } catch {
+    // Missing or damaged test observation cannot change traversal behavior.
+  }
+}
+
 const unsupported = (message: string): Error =>
   new Error(`Browser history traversal is unsupported: ${message}`);
 
@@ -111,11 +234,13 @@ function navigationFor(window: Window): Navigation | undefined {
 export function installBrowserHistory(
   options: BrowserHistoryAdapterOptions,
 ): BrowserHistoryAdapter {
-  const navigation = navigationFor(options.window);
+  const window = options.window;
+  const navigation = navigationFor(window);
+  const adapter = navigation ? installNavigation(options, navigation) : installHistory(options);
 
-  if (navigation) return installNavigation(options, navigation);
+  installReturnObservation(window, options, adapter);
 
-  return installHistory(options);
+  return adapter;
 }
 
 function installNavigation(
@@ -353,6 +478,8 @@ function installNavigation(
   };
 
   const listener = (event: NavigateEvent) => {
+    recordFirstReturn(options, "adapter-event");
+
     if (options.ownsDocumentEvent?.(event)) return;
 
     if (event.navigationType !== "traverse") return onProgrammaticNavigate(event);
@@ -413,6 +540,11 @@ function installNavigation(
 
         states.set(effective.key, effective.state);
       }
+
+      recordFirstReturn(options, "on-traverse", () => ({
+        fields: { mode: "navigation", hasEntryHistory: effective.history !== undefined },
+        tracked: effective.history,
+      }));
 
       return options.onTraverse(effective, event.signal);
     };
@@ -540,6 +672,7 @@ function installNavigation(
     };
 
     try {
+      recordFirstReturn(options, "native-intercept-attempt");
       event.intercept({
         focusReset: "manual",
         scroll: "manual",
@@ -689,6 +822,8 @@ function installHistory(options: BrowserHistoryAdapterOptions): BrowserHistoryAd
   let pendingEntry: BrowserHistoryEntry | undefined;
 
   const listener = () => {
+    recordFirstReturn(options, "adapter-event");
+
     if (disposed) return;
 
     const destination = options.readEntry!(options.window.location.href);
@@ -833,7 +968,14 @@ function installHistory(options: BrowserHistoryAdapterOptions): BrowserHistoryAd
     }
 
     void Promise.resolve()
-      .then(() => options.onTraverse!(destination, controller.signal))
+      .then(() => {
+        recordFirstReturn(options, "on-traverse", () => ({
+          fields: { mode: "history", hasEntryHistory: destination.history !== undefined },
+          tracked: destination.history,
+        }));
+
+        return options.onTraverse!(destination, controller.signal);
+      })
       .then(
         (result) => {
           if (disposed || controller.signal.aborted || pending !== controller) return;

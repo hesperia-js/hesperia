@@ -19,7 +19,9 @@ import { createQueryParams, readonlyQueryParams, type ReadonlyQueryParams } from
 import { PageCache } from "./page-cache.ts";
 import type { RouteRenderFailure, RouteRenderFailureReader } from "./navigation-outcome.ts";
 import {
+  bindFirstReturn,
   installBrowserHistory,
+  recordFirstReturn,
   type BrowserHistoryAdapter,
   type BrowserHistoryEntry,
 } from "./browser-history.ts";
@@ -2108,10 +2110,22 @@ export class Router {
       readRenderFailure: RouteRenderFailureReader = () => undefined,
     ): void => {
       const guarded = () => {
-        if (this.disposed || this.navigationRevision !== revision) return;
+        if (this.disposed || this.navigationRevision !== revision) {
+          recordFirstReturn(this, "presentation-superseded");
+          return;
+        }
 
+        recordFirstReturn(this, "presentation-start");
         commit();
+
+        recordFirstReturn(this, "presentation-end");
       };
+
+      recordFirstReturn(this, "presentation-scheduled", () => ({
+        fields: {
+          deferred: deferPresentation !== undefined,
+        },
+      }));
 
       if (deferPresentation) deferPresentation(guarded, readRenderFailure);
       else guarded();
@@ -2346,10 +2360,20 @@ export class Router {
         return { status: "committed", url: url.href };
       }
 
+      const destinationMatchesTarget = destinationEntry ? destinationEntry.url === url.href : false;
       const cached =
-        destinationEntry && destinationEntry.url === url.href
+        destinationEntry && destinationMatchesTarget
           ? this.pageCache.get(destinationEntry.id)
           : undefined;
+
+      recordFirstReturn(this, "cache-lookup", () => ({
+        fields: {
+          hasDestination: destinationEntry !== undefined,
+          destinationMatchesTarget,
+          hasCached: cached !== undefined,
+        },
+        tracked: destinationEntry,
+      }));
 
       if (
         cached &&
@@ -2357,6 +2381,8 @@ export class Router {
         (!cached.candidate.routeLoad?.actionRouteIds.length ||
           retainedRouteDataForCandidate(cached.prepared, cached.candidate))
       ) {
+        recordFirstReturn(this, "cached-route-eligible");
+
         const params = cached.params;
         const querySnapshot = readonlyQueryParams(url.search);
 
@@ -2449,7 +2475,11 @@ export class Router {
 
         if (!permitted) return { status: "denied", url: url.href };
 
+        recordFirstReturn(this, "cached-prepare-restore-start", () => ({
+          method: [cached.prepared, "prepareRestore"],
+        }));
         await wait(cached.prepared.prepareRestore?.(controller.signal));
+        recordFirstReturn(this, "cached-prepare-restore-end");
 
         const previous = this.active;
         const previousSnapshot = previous?.entry ? this.presentation.capture() : undefined;
@@ -2469,7 +2499,11 @@ export class Router {
         }
 
         try {
+          recordFirstReturn(this, "cached-restore-start", () => ({
+            method: [cached.prepared, "restore"],
+          }));
           cached.prepared.restore?.(new Set(previous?.prepared.owners ?? []));
+          recordFirstReturn(this, "cached-restore-end");
         } catch (error) {
           if (parkedPrevious) {
             try {
@@ -2548,6 +2582,8 @@ export class Router {
 
         return { status: "committed", url: url.href };
       }
+
+      recordFirstReturn(this, "cached-route-skipped");
 
       const redirects = redirectTrail;
       let selected = routeDataContinuation?.url ?? url.href;
@@ -2861,10 +2897,23 @@ export class Router {
               : undefined;
         const witness = cached && retainedSnapshot(cached);
 
+        recordFirstReturn(this, "retained-data-lookup", () => ({
+          fields: {
+            hasCached: cached !== undefined,
+            eligible: witness !== undefined,
+            active: cached !== undefined && cached === current,
+          },
+          tracked: entry,
+        }));
+
         if (!cached || !witness) return false;
 
         if (cached !== current) {
+          recordFirstReturn(this, "retained-data-prepare-restore-start", () => ({
+            method: [cached.prepared, "prepareRestore"],
+          }));
           await wait(cached.prepared.prepareRestore?.(controller.signal));
+          recordFirstReturn(this, "retained-data-prepare-restore-end");
           assertCurrent();
 
           if (!witness.isCurrent()) return false;
@@ -2879,7 +2928,11 @@ export class Router {
           if (canPark) previous!.prepared.park?.(preserving);
 
           try {
+            recordFirstReturn(this, "retained-data-restore-start", () => ({
+              method: [cached.prepared, "restore"],
+            }));
             cached.prepared.restore?.(new Set(previous?.prepared.owners ?? []));
+            recordFirstReturn(this, "retained-data-restore-end");
             restored = true;
             assertCurrent();
 
@@ -3259,6 +3312,15 @@ export class Router {
         previous.prepared.restore !== undefined &&
         retainedPreviousKeys.length > 0;
 
+      recordFirstReturn(this, "outgoing-cache-decision", () => ({
+        fields: {
+          hasPrevious: previous !== undefined,
+          preservePrevious,
+          hasRetainedKeys: retainedPreviousKeys.length > 0,
+        },
+        tracked: previous?.entry,
+      }));
+
       if (previous?.entry && outgoingSnapshot)
         this.presentationSnapshots.set(previous.entry.id, outgoingSnapshot);
 
@@ -3491,12 +3553,20 @@ export class Router {
     afterCommit?: () => void;
     readRenderFailure?: RouteRenderFailureReader;
   }> {
+    recordFirstReturn(this, "route-history-enter", () => ({ fields: { aborted: signal.aborted } }));
+
     if (signal.aborted) return { status: "cancelled", url: entry.url };
 
     const tracked =
       entry.history ??
       this.history.read(entry.url, entry.state) ??
       (entry.key.startsWith("hesperia-") ? this.history.read(entry.url) : undefined);
+
+    recordFirstReturn(this, "route-history-tracked", () => ({
+      fields: { found: tracked !== undefined },
+      tracked,
+    }));
+
     const override = {
       url: entry.url,
       entry: tracked,
@@ -3517,6 +3587,13 @@ export class Router {
           readRenderFailure = readFailure;
         },
       );
+
+      recordFirstReturn(this, "route-history-result", () => ({
+        fields: {
+          status: result.status,
+          hasAfterCommit: afterCommit !== undefined,
+        },
+      }));
 
       return { ...result, afterCommit, readRenderFailure };
     } catch (error) {
@@ -3626,6 +3703,7 @@ export class Router {
         for (const observer of this.historyObservers) observer.traversalAccepted(entry);
       },
       onCommit: (entry, result) => {
+        recordFirstReturn(this, "adapter-commit", () => ({ tracked: entry.history }));
         this.historyNavigation?.notifyCommitted(entry);
 
         for (const observer of this.historyObservers)
@@ -3638,6 +3716,8 @@ export class Router {
     });
 
     this.historyNavigation = adapter;
+
+    bindFirstReturn(this, adapter);
 
     const remove = () => {
       if (this.historyNavigation === adapter) {

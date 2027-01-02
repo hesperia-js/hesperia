@@ -5018,7 +5018,7 @@ interface PendingBinding {
   readonly path: readonly string[];
 }
 
-const authoredImportScanner = new Bun.Transpiler({ loader: "tsx" });
+let authoredImportScanner: Bun.Transpiler | undefined;
 
 // These names are the ECMAScript built-in callable values and standard namespace methods
 // declared by the installed TypeScript 7.0.2 lib.es2025.* definitions. The table is deliberately
@@ -15873,9 +15873,11 @@ class ClosureAnalysis {
 
     if (this.#checkedAuthoredImports.has(identity)) return;
 
+    const scanner = (authoredImportScanner ??= new Bun.Transpiler({ loader: "tsx" }));
+
     this.#checkedAuthoredImports.add(identity);
 
-    for (const span of authoredEnvValueImports(module.filename, module.source))
+    for (const span of authoredEnvValueImports(module.filename, module.source, scanner))
       this.error(
         module,
         "HES-CAPABILITY",
@@ -15887,7 +15889,7 @@ class ClosureAnalysis {
     let requests: ReturnType<Bun.Transpiler["scanImports"]>;
 
     try {
-      requests = authoredImportScanner.scanImports(module.source);
+      requests = scanner.scanImports(module.source);
     } catch {
       return;
     }
@@ -16380,10 +16382,13 @@ class ClosureAnalysis {
   }
 }
 
-function authoredEnvValueImports(filename: string, source: string): readonly SourceSpan[] {
+function authoredEnvValueImports(
+  filename: string,
+  source: string,
+  scanner: Bun.Transpiler,
+): readonly SourceSpan[] {
   try {
-    if (!authoredImportScanner.scanImports(source).some((item) => item.path === "hesperia/env"))
-      return [];
+    if (!scanner.scanImports(source).some((item) => item.path === "hesperia/env")) return [];
   } catch {
     if (!source.includes("hesperia") && !source.includes("\\u")) return [];
   }

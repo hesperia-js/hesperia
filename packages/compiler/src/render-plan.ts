@@ -18,6 +18,14 @@ import {
 import type { OperationCallMetadata } from "./operation-call-analysis.ts";
 import type { ComponentPropsAnalysis } from "./props-analysis.ts";
 
+/** An exact, direct dormant Mutation acquisition reconstructed for its consuming Owner. */
+interface RenderMutationTaskCapture {
+  readonly componentId: string;
+  readonly useId: string;
+  readonly importedBindingId: string;
+  readonly memberName: string;
+}
+
 /** A captured lexical value; executable continuations remain generated module code. */
 export type RenderSourceUseKind = "state" | "derived" | "query" | "feed" | "channel" | "graph";
 
@@ -76,6 +84,8 @@ export interface RenderCapture {
   readonly sourceProjection?: "accessor" | "native";
   /** How the actual source value is aliased into this capture. */
   readonly sourceUseAlias?: "awaited" | "base-feed" | "projected-feed" | "channel";
+  /** The checked acquisition of a dormant, Owner-local Mutation controller. */
+  readonly mutationTask?: RenderMutationTaskCapture;
   /** Direct immutable alias to an owned native fragment reconstruction. */
   readonly renderedArrayAlias?: {
     readonly bindingId: string;
@@ -1220,6 +1230,16 @@ export function analyzeRenderPlan(
         });
       }
 
+      if (checkedOperationCalls && !(source.kind === "arrow" && source.expressionBody))
+        bindDormantMutationCaptures(
+          source.body as CanonicalStatementBlock,
+          componentId,
+          continuations,
+          bindings,
+          metadataBridgeScopes,
+          checkedOperationCalls,
+        );
+
       const propsParameter = source.parameters[0];
       const authoredParameterStart = propsParameter
         ? (mapAuthoredOffset?.(propsParameter.span.start) ?? propsParameter.span.start)
@@ -1605,6 +1625,75 @@ function clientNamespace(
   return binding?.mutable !== true && initializer && !isCanonicalChild(initializer)
     ? clientNamespace(initializer, clients, bindings, visited)
     : false;
+}
+
+function bindDormantMutationCaptures(
+  body: CanonicalStatementBlock,
+  componentId: string,
+  continuations: AnalyzedRenderContinuation[],
+  bindings: ReadonlyMap<string, Binding>,
+  metadataBridgeScopes: ReadonlyMap<object, readonly RenderCapture[]>,
+  checkedOperationCalls: WeakMap<object, OperationCallMetadata>,
+): void {
+  const tasks = new Map<string, RenderMutationTaskCapture>();
+
+  // A direct body declaration executes at most once per component occurrence.
+  for (const statement of body.body) {
+    if (statement.kind !== "variable" || statement.declarationKind !== "const") continue;
+
+    for (const { pattern, initializer } of statement.declarations) {
+      if (
+        pattern.kind !== "identifier" ||
+        !pattern.bindingId ||
+        initializer?.kind !== "call" ||
+        initializer.optional ||
+        initializer.arguments.length !== 0 ||
+        checkedOperationCalls.get(initializer)?.kind !== "mutation"
+      )
+        continue;
+
+      const callee = initializer.callee;
+
+      if (
+        callee.kind !== "member" ||
+        callee.computed ||
+        callee.optional ||
+        callee.property.kind !== "identifier" ||
+        callee.object.kind !== "identifier" ||
+        !callee.object.referenceId ||
+        bindings.get(callee.object.referenceId)?.imported !== true
+      )
+        continue;
+
+      tasks.set(
+        pattern.bindingId,
+        Object.freeze({
+          componentId,
+          useId: componentId + "/mutation:" + String(initializer.span.start),
+          importedBindingId: callee.object.referenceId,
+          memberName: callee.property.name,
+        }),
+      );
+    }
+  }
+
+  // Metadata uses their own lexical bridge and are outside this capture path.
+  for (const captures of metadataBridgeScopes.values())
+    for (const capture of captures) tasks.delete(capture.id);
+
+  if (!tasks.size) return;
+
+  for (const [index, continuation] of continuations.entries()) {
+    const captures = continuation.captures.map((capture) => {
+      const mutationTask = tasks.get(capture.id);
+
+      return mutationTask && capture.kind === "value" && !capture.mutable && !capture.sourceUseId
+        ? { ...capture, mutationTask }
+        : capture;
+    });
+
+    continuations[index] = { ...continuation, captures };
+  }
 }
 
 function clientValueOperation(

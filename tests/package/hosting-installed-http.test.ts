@@ -9488,9 +9488,15 @@ if (!anyAdmissionRequested) {
   );
 }
 
-async function runInstalledDataResume(mode: boolean | "channel") {
+async function runInstalledDataResume(mode: boolean | "channel", replayGraphAction = false) {
   const observed = mode === true;
   const channel = mode === "channel";
+  const paired = mode === false;
+  const arm = replayGraphAction ? "graph-call" : "owner-task";
+
+  if (replayGraphAction && !paired)
+    throw new Error("The graph-call comparison requires the ordinary mounted Query pair");
+
   const deadlineAt = Date.now() + 200_000;
   const workspace = await getInstalledWorkspace();
 
@@ -9522,7 +9528,9 @@ async function runInstalledDataResume(mode: boolean | "channel") {
       ? "external Native Channel resume app"
       : observed
         ? "external Native observed Query app"
-        : "external Native Query result app",
+        : replayGraphAction
+          ? "external Native Query result graph-call app"
+          : "external Native Query result app",
   );
   const fixture = join(
     import.meta.dir,
@@ -9564,10 +9572,61 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     );
   } else if (!channel) {
     const local = join("src", "routes", "local-only");
+    const localPage = join(application, local, "+page.tsx");
 
     await createTestDirectory(join(application, local));
+    await copyTestFile(
+      join(fixture, "src", "CachedQuery.tsx"),
+      join(application, "src", "CachedQuery.tsx"),
+    );
     await copyTestFile(join(fixture, "local-api.ts"), join(application, "local-api.ts"));
-    await copyTestFile(join(fixture, local, "+page.tsx"), join(application, local, "+page.tsx"));
+    await copyTestFile(join(fixture, local, "+page.tsx"), localPage);
+
+    if (paired) {
+      const input = await readFile(localPage, "utf8");
+      const original = input.replaceAll("\r\n", "\n");
+      const hash = (source: string) => sha256(Buffer.from(source));
+
+      if (hash(original) !== "c31279aeb03d438c36e8eb660801a6da694f4a15f71efc7322fa95ff095b4604")
+        throw new Error("The mounted Query comparison source changed");
+
+      const retained = original
+        .replace(
+          '  const receipt = client.state("idle");\n',
+          '  const receipt = client.state("idle");\n\n  void invalidate;\n',
+        )
+        .replace(
+          "on:click={() => window.history.back()}",
+          [
+            "on:click={() => {",
+            '          console.info("q15-page-return-handler");',
+            "          window.history.back();",
+            "        }}",
+          ].join("\n"),
+        );
+      const selected = replayGraphAction
+        ? retained
+            .replace(
+              "import { api as pageApi, inspectPageQuery }",
+              "import { api as pageApi, graph, inspectPageQuery }",
+            )
+            .replace(
+              "await invalidate.run(undefined);",
+              "await graph.api.invalidatePage(undefined);",
+            )
+        : retained;
+      const expected = replayGraphAction
+        ? "1099a24a9e0afa8bc9f697ace4c1ad27e0716c1af9c09fe65e2876d38007d281"
+        : "2f9d7ac2b3f2e4046bc4c9a033b1523bcebc7676384baf42610380b73a91560e";
+
+      if (hash(selected) !== expected)
+        throw new Error("The mounted Query comparison route changed");
+
+      await writeFile(
+        localPage,
+        input.includes("\r\n") ? selected.replaceAll("\n", "\r\n") : selected,
+      );
+    }
   }
 
   if (channel) {
@@ -9610,6 +9669,11 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   let verification: Promise<void> | undefined;
   let browserClosing: Promise<void> | undefined;
   let stdinClosing: Promise<number> | undefined;
+  let listenerReady = false;
+  let listenerRetired = false;
+  let outputDrained = false;
+  let browserLaunchAttempted = false;
+  let browserClosed = false;
 
   try {
     const { output } = await waitForGuardedPromise(
@@ -9622,6 +9686,8 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     if (!origin) throw new Error("The installed Query listener exited before readiness");
     if (!new URL(origin).port) throw new Error("The installed Query listener has no bound port");
 
+    listenerReady = true;
+    browserLaunchAttempted = true;
     browser = await chromium.launch({
       ...browserLaunchOptions("chromium"),
       timeout: Math.max(1, Math.min(20_000, deadlineAt - Date.now())),
@@ -9646,12 +9712,16 @@ async function runInstalledDataResume(mode: boolean | "channel") {
         createSetupGuard(10_000),
         "Chromium did not close after the installed Query test",
       );
+      browserClosed = !browser.isConnected();
     }
   } catch (cause) {
     failures.push(cause);
   }
 
-  if (verification && !(await waitForPromise(verification, outputDrainTimeoutMs)))
+  const verificationRetired =
+    verification === undefined || (await waitForPromise(verification, outputDrainTimeoutMs));
+
+  if (!verificationRetired)
     failures.push(new Error("The installed Query browser verification did not retire"));
 
   try {
@@ -9673,12 +9743,15 @@ async function runInstalledDataResume(mode: boolean | "channel") {
       "The installed Bun/Hono Query listener did not close",
     );
 
+    listenerRetired = true;
+
     if (status !== 0) throw new Error("Installed Query listener exited with code " + status);
   } catch (cause) {
     failures.push(cause);
 
     try {
       await stopChild(listener);
+      listenerRetired = true;
     } catch (cleanup) {
       failures.push(cleanup);
     }
@@ -9688,6 +9761,8 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     const output = await readProcessOutput(stdout, stderr, outputDrainTimeoutMs);
 
     if (output.kind === "timeout") throw new Error("Installed Query listener output did not drain");
+
+    outputDrained = true;
 
     if (
       failures.length === 0 &&
@@ -9700,12 +9775,67 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 
   const closing = [browserClosing, stdinClosing].filter((operation) => operation !== undefined);
 
-  if (!(await waitForPromise(Promise.allSettled(closing), outputDrainTimeoutMs)))
+  const closeJoined = await waitForPromise(Promise.allSettled(closing), outputDrainTimeoutMs);
+
+  if (!closeJoined)
     failures.push(new Error("Installed Query browser or listener shutdown remained unsettled"));
 
-  if (failures.length > 0) {
-    let message = "Installed Bun/Hono Query result verification failed";
+  let message = "Installed Bun/Hono Query result verification failed";
 
+  if (paired) {
+    try {
+      // The production HTTP projection can hide the sender fault entirely.
+      const unsupportedFunction =
+        /^RenderFault: Required resume data contains an unsupported function value\r?$/mu;
+      const startupFailure = !listenerReady && failures.length > 0;
+      const stderrText = stderr.partial();
+      const detail = JSON.stringify({
+        arm,
+        pid: listener.pid,
+        exitCode: listener.exitCode,
+        signalCode: listener.signalCode,
+        listenerReady,
+        listenerRetired,
+        outputDrained,
+        stdoutSettled: stdout.progress.readerSettled,
+        stderrSettled: stderr.progress.readerSettled,
+        browser: !browserLaunchAttempted
+          ? "never-started"
+          : browser === undefined
+            ? "launch-unconfirmed"
+            : browserClosed
+              ? "closed"
+              : "close-unconfirmed",
+        verification:
+          verification === undefined
+            ? "never-started"
+            : verificationRetired
+              ? "settled"
+              : "unsettled",
+        closeJoined,
+        senderFault: unsupportedFunction.test(stderrText)
+          ? "unsupported-function-reported"
+          : "unobserved",
+        failures: failures.length,
+        ...(startupFailure && stderrText
+          ? {
+              startupStderr:
+                stderrText.length <= 8192
+                  ? stderrText
+                  : stderrText.slice(0, 4096) + "…" + stderrText.slice(-4096),
+            }
+          : {}),
+      });
+
+      if (startupFailure) message += "\n" + stdout.partial() + "\n" + stderrText;
+      if (failures.length > 0) message += "\n" + detail;
+
+      if (failures.length === 0) console.info("Installed mounted Query comparison", detail);
+      else console.error("Installed mounted Query comparison", detail);
+    } catch {
+      // A diagnostic failure must not replace the listener or cleanup failures.
+    }
+  } else if (failures.length > 0) {
     try {
       const detail = stderr.partial();
 
@@ -9722,9 +9852,9 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     } catch {
       // A reporting failure must not replace the listener or cleanup failures.
     }
-
-    throw new AggregateError(failures, message, { cause: failures[0] });
   }
+
+  if (failures.length > 0) throw new AggregateError(failures, message, { cause: failures[0] });
 }
 
 if (!anyAdmissionRequested) {
@@ -9746,6 +9876,11 @@ if (!anyAdmissionRequested) {
   test(
     "packed Bun Hono restores a checked Query result and preserves a browser commit",
     () => runInstalledDataResume(false),
+    240_000,
+  );
+  test(
+    "packed Bun Hono restores a checked Query result and preserves a browser commit (graph-call control)",
+    () => runInstalledDataResume(false, true),
     240_000,
   );
   test(

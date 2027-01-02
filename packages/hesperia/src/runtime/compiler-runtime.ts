@@ -58,6 +58,8 @@ export type RenderedRouteArgument<Configuration> = Configuration & {
 export { createInternalStyleRuntime } from "./style.ts";
 export {
   captureComponent,
+  captureDormantMutationTask,
+  prepareDormantMutationTask,
   prepareResumeQuery,
   readResumeCapture,
   readResumeCell,

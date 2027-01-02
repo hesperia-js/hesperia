@@ -104,6 +104,7 @@ import {
   readActualGraphConstruction,
   resolveProjectorFreeImportedChannelMember,
   resolveProjectorFreeImportedApiMember,
+  resolveProjectorFreeImportedMutationMember,
   resolveProjectorFreeImportedPositionedFeedMember,
   type ProjectorFreeImportedApiMember,
   type RequestApiScope,
@@ -225,6 +226,12 @@ export interface ResumeCapture {
   readonly id: string;
   readonly kind: "value" | "state" | "props";
   readonly value: unknown;
+  /** @internal The checked occurrence of an unused Mutation controller. */
+  readonly dormantMutation?: {
+    readonly ownerId: string;
+    readonly componentId: string;
+    readonly useId: string;
+  };
   /** Runtime-recorded binding identity, separate from the ordinary data codec. */
   readonly binding?: true;
   /** Only compiler-recorded props mappings use accessor reconstruction. */
@@ -6970,6 +6977,232 @@ export function withResumeSourceCandidate<T>(
     if (previous) preparingSourceCandidates.set(owner, previous);
     else preparingSourceCandidates.delete(owner);
   }
+}
+
+const dormantMutationSenderCaptures = new WeakMap<
+  ResumeCapture,
+  { readonly owner: Owner; readonly recheck: () => void }
+>();
+
+interface DormantMutationReceiver {
+  candidate: import("./resume.ts").ResumePreparationCandidate | undefined;
+  readonly tasks: Map<
+    string,
+    {
+      readonly importedMarker: unknown;
+      readonly memberName: string;
+      readonly task: unknown;
+      readonly recheck: () => void;
+    }
+  >;
+  readonly captures: WeakMap<ResumeCapture, { readonly task: unknown }>;
+  readonly registerRelease: import("../data/task.ts").TaskReleaseRegistrar;
+  release(reason: unknown): void;
+}
+
+const dormantMutationReceivers = new WeakMap<Owner, { current?: DormantMutationReceiver }>();
+
+/** @internal Capture the selected occurrence without transferring its controller. */
+export function captureDormantMutationTask(
+  owner: Owner,
+  id: string,
+  componentId: string,
+  useId: string,
+  importedMarker: unknown,
+  memberName: string,
+  task: unknown,
+): ResumeCapture {
+  const member = resolveProjectorFreeImportedMutationMember(owner, importedMarker, memberName);
+
+  if (!member)
+    throw new RenderFault("resume-source", "A Mutation capture has no direct Data member");
+
+  const recheck = () => member.assertDormant(task);
+
+  recheck();
+
+  const capture: ResumeCapture = Object.freeze({
+    id,
+    kind: "value",
+    value: undefined,
+    dormantMutation: Object.freeze({ ownerId: owner.identity, componentId, useId }),
+  });
+
+  dormantMutationSenderCaptures.set(capture, { owner, recheck });
+  return capture;
+}
+
+function recheckDormantMutationCapture(owner: Owner, capture: ResumeCapture): void {
+  const sender = dormantMutationSenderCaptures.get(capture);
+
+  if (!sender || sender.owner !== owner)
+    throw new RenderFault("resume-source", "A Mutation capture has another sender Owner");
+
+  sender.recheck();
+}
+
+const preparingSidecarFreeMutations = new WeakMap<
+  Owner,
+  {
+    readonly candidate: import("./resume.ts").ResumePreparationCandidate;
+    readonly component: ComponentResumeRecord;
+  }
+>();
+
+/** @internal Bind only dormant Mutation preparation for a descriptor without a Native image. */
+export function prepareSidecarFreeResumeDescriptor(
+  owner: Owner,
+  component: ComponentResumeRecord,
+  descriptor: ComponentResumeDescriptor,
+  candidate: import("./resume.ts").ResumePreparationCandidate,
+  observationCohort?: PassiveQueryObservationCohort,
+): void {
+  candidate.assertCurrent();
+
+  if (
+    candidate.owners.get(owner.identity) !== owner ||
+    candidate.rootOwner.context !== owner.context ||
+    preparingSidecarFreeMutations.has(owner)
+  )
+    throw new RenderFault("resume-source", "A sidecar-free descriptor has another candidate Owner");
+
+  preparingSidecarFreeMutations.set(owner, { candidate, component });
+
+  try {
+    descriptor.prepare?.(owner, component, observationCohort);
+  } finally {
+    preparingSidecarFreeMutations.delete(owner);
+  }
+}
+
+/** @internal Prepare one dormant controller for a selected checked receiver binding. */
+export function prepareDormantMutationTask(
+  owner: Owner,
+  component: ComponentResumeRecord,
+  record: ComponentResumeRecord | ResumeEffectRecord,
+  id: string,
+  componentId: string,
+  useId: string,
+  importedMarker: unknown,
+  memberName: string,
+): void {
+  owner.assertActive();
+  const sidecarFree = preparingSidecarFreeMutations.get(owner);
+  const candidate =
+    preparingSourceCandidates.get(owner) ??
+    (sidecarFree?.component === component ? sidecarFree.candidate : undefined);
+  const captures = record.captures.filter((entry) => entry.id === id);
+  const capture = captures[0];
+  const reference = capture?.dormantMutation;
+
+  if (
+    !candidate ||
+    candidate.owners.get(owner.identity) !== owner ||
+    candidate.rootOwner.context !== owner.context ||
+    component.owner !== owner.identity ||
+    component.componentId !== componentId ||
+    record.owner !== owner.identity ||
+    (record !== component && !component.effects.some((effect) => effect === record)) ||
+    captures.length !== 1 ||
+    !capture ||
+    capture.kind !== "value" ||
+    capture.value !== undefined ||
+    !reference ||
+    reference.ownerId !== owner.identity ||
+    reference.componentId !== componentId ||
+    reference.useId !== useId
+  )
+    throw new RenderFault("resume-source", "A Mutation capture has no exact checked receiver");
+
+  candidate.assertCurrent();
+  let slot = dormantMutationReceivers.get(owner);
+
+  if (!slot) {
+    const owned: { current?: DormantMutationReceiver } = {};
+
+    owner.onRelease(() => {
+      dormantMutationReceivers.delete(owner);
+      owned.current?.release(owner.signal.reason);
+    });
+    dormantMutationReceivers.set(owner, owned);
+    slot = owned;
+  }
+
+  let prepared = slot.current;
+
+  if (prepared && prepared.candidate !== candidate)
+    throw new RenderFault("resume-source", "A Mutation capture belongs to another candidate");
+
+  if (!prepared) {
+    const owned = slot;
+    const releases: ((reason: unknown, revoked?: true) => void)[] = [];
+    let releaseReason: unknown;
+    let revoked: true | undefined;
+    const receiver: DormantMutationReceiver = {
+      candidate,
+      tasks: new Map(),
+      captures: new WeakMap(),
+      registerRelease(release) {
+        if (owned.current === receiver) releases.push(release);
+        else release(releaseReason, revoked);
+      },
+      release(reason) {
+        if (owned.current !== receiver) return;
+
+        delete owned.current;
+        releaseReason = reason;
+        revoked = receiver.candidate === undefined ? undefined : true;
+        const failures: unknown[] = [];
+
+        for (const release of releases.splice(0).reverse()) {
+          try {
+            release(reason, revoked);
+          } catch (failure) {
+            failures.push(failure);
+          }
+        }
+
+        receiver.tasks.clear();
+
+        if (failures.length === 1) throw failures[0];
+
+        if (failures.length > 1)
+          throw new AggregateError(failures, "Mutation receiver cleanup failed");
+      },
+    };
+
+    candidate.registerDormantMutationReceiver(
+      () => {
+        receiver.candidate = undefined;
+      },
+      (reason) => receiver.release(reason),
+    );
+    owned.current = receiver;
+    prepared = receiver;
+  }
+
+  let entry = prepared.tasks.get(useId);
+
+  if (entry) {
+    if (entry.importedMarker !== importedMarker || entry.memberName !== memberName)
+      throw new RenderFault("resume-source", "A Mutation capture changed its checked member");
+
+    entry.recheck();
+  } else {
+    const member = resolveProjectorFreeImportedMutationMember(owner, importedMarker, memberName);
+
+    if (!member)
+      throw new RenderFault("resume-source", "A Mutation receiver has no direct Data member");
+
+    const task = member.construct(prepared.registerRelease);
+
+    candidate.assertCurrent();
+    entry = { importedMarker, memberName, task, recheck: () => member.assertDormant(task) };
+    prepared.tasks.set(useId, entry);
+  }
+
+  candidate.assertCurrent();
+  prepared.captures.set(capture, entry);
 }
 
 /** @internal Identify the active issuer-owned ordinary or route candidate before source operand evaluation. */
@@ -16881,6 +17114,12 @@ function createComponentRecordSnapshotter(
     captureOwner: Owner,
   ): readonly ResumeCapture[] =>
     values.map((original) => {
+      if (original.dormantMutation !== undefined) {
+        recheckDormantMutationCapture(captureOwner, original);
+
+        return original;
+      }
+
       let capture = original;
 
       if (original.bridge) {
@@ -18941,6 +19180,13 @@ function beginOrdinaryResumeSourcePreparation(session: ServerRenderSession): {
         "The ordinary component population changed during preparation",
       );
 
+    for (const [owner, record] of recordSnapshot) {
+      const inputs = rawInputs.get(record)!;
+
+      for (const capture of [...inputs.captures, ...[...inputs.effects.values()].flat()])
+        if (capture.dormantMutation !== undefined) recheckDormantMutationCapture(owner, capture);
+    }
+
     for (const source of required) {
       if (
         readActualResumeSourceOrNative(source.owner, source.actual) !== source ||
@@ -20607,6 +20853,15 @@ export function readResumeCapture(
   const capture = record.captures.find((capture) => capture.id === id);
 
   if (!capture) throw new RenderFault("resume-capture", `Required resume capture ${id} is missing`);
+
+  if (capture.dormantMutation !== undefined) {
+    const prepared = dormantMutationReceivers.get(owner)?.current?.captures.get(capture);
+
+    if (!prepared)
+      throw new RenderFault("resume-source", "A Mutation capture was not prepared for this Owner");
+
+    return prepared.task;
+  }
 
   if (capture.sourceUseAlias === "channel") {
     if (!capture.sourceUseId || !capture.sourceComponentId)

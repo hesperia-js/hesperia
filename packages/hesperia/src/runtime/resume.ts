@@ -33,6 +33,7 @@ import { installRootProjectPolicy, type CompiledProjectPolicy } from "./project-
 import {
   serverRenderReference,
   prepareOrdinaryResumeComponentSources,
+  prepareSidecarFreeResumeDescriptor,
   prepareOrdinaryResumeQueryArguments,
   prepareOrdinaryResumeFeedArguments,
   hasPageChannelCalls,
@@ -2086,6 +2087,7 @@ export interface ResumePreparationCandidate {
   readonly owners: ReadonlyMap<string, Owner>;
   readonly signal: AbortSignal;
   assertCurrent(): void;
+  registerDormantMutationReceiver(publish: () => void, discard: (reason: unknown) => void): void;
   enrollRetirement(original: Promise<unknown> | undefined, cleanup: Promise<unknown>): void;
 }
 
@@ -2548,6 +2550,11 @@ function prepareResumeTreeCore(
     Promise<unknown>,
     { original: Promise<unknown> | undefined }
   >();
+  const dormantMutationReceivers: {
+    publish: () => void;
+    discard: (reason: unknown) => void;
+  }[] = [];
+  const dormantMutationCleanupFailures: unknown[] = [];
   let candidateSourcePopulationCheck: (() => void) | undefined;
   let candidateRevoked = false;
   let candidateFinished = false;
@@ -2561,18 +2568,28 @@ function prepareResumeTreeCore(
     candidateReason = reason;
     hasCandidateReason = true;
     if (!candidateAbort.signal.aborted) candidateAbort.abort(reason);
+
+    for (const receiver of dormantMutationReceivers.splice(0)) {
+      try {
+        receiver.discard(reason);
+      } catch (failure) {
+        dormantMutationCleanupFailures.push(failure);
+      }
+    }
+
     removeStageAbortListener();
   };
   const finishSourceCandidate = (): void => {
     candidateFinished = true;
+
+    for (const receiver of dormantMutationReceivers.splice(0)) receiver.publish();
     removeStageAbortListener();
   };
   const settleCandidateRetirements = (): Promise<void> => {
     const retirements = [...candidateRetirements.keys()];
+    const failures = dormantMutationCleanupFailures.splice(0);
 
     return Promise.allSettled(retirements).then((results) => {
-      const failures: unknown[] = [];
-
       for (const result of results) if (result.status === "rejected") failures.push(result.reason);
       if (failures.length === 1) throw failures[0];
 
@@ -2612,6 +2629,12 @@ function prepareResumeTreeCore(
 
       root.assertActive();
     },
+    registerDormantMutationReceiver(publish, discard) {
+      if (candidateRevoked || candidateFinished)
+        return claimFault("A Mutation receiver requires a pending source candidate");
+
+      dormantMutationReceivers.push({ publish, discard });
+    },
     enrollRetirement(original, cleanup) {
       const existing = candidateRetirements.get(cleanup);
 
@@ -2636,14 +2659,13 @@ function prepareResumeTreeCore(
   };
   const disposeCandidate = (reason: unknown, preserveDOM: boolean): void => {
     revokeSourceCandidate(reason);
+    const failures = dormantMutationCleanupFailures.splice(0);
 
     if (preserveDOM)
       for (const owner of owners.values())
         if (!basis || !basis.owners.has(owner.identity)) owner.nodes.clear();
 
     if (!route) {
-      const failures: unknown[] = [];
-
       try {
         if (observationCohort) discardPassiveQueryObservationCohort(observationCohort);
       } catch (error) {
@@ -2663,8 +2685,6 @@ function prepareResumeTreeCore(
 
       return;
     }
-
-    const failures: unknown[] = [];
 
     try {
       if (observationCohort) discardPassiveQueryObservationCohort(observationCohort);
@@ -3633,7 +3653,14 @@ function prepareResumeTreeCore(
           withResumeSourceCandidate(owner, sourceCandidate, () =>
             prepareOrdinaryResumeComponentSources(owner, component, descriptor, observationCohort),
           );
-        else descriptor.prepare?.(owner, component, observationCohort);
+        else if (descriptor.prepare)
+          prepareSidecarFreeResumeDescriptor(
+            owner,
+            component,
+            descriptor,
+            sourceCandidate,
+            observationCohort,
+          );
       }
 
       preparedRecords.add(component);

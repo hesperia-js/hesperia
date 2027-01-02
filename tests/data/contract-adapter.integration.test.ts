@@ -34,6 +34,7 @@ import {
   createRecordedAeoliaGraph,
   createRequestApiScope,
   markImportedApi,
+  resolveProjectorFreeImportedMutationMember,
   type RequestApiPair,
 } from "../../packages/hesperia/src/data/api.ts";
 import { queryOptions, reset, withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
@@ -56,9 +57,18 @@ import {
   createClient,
   readActualReactiveConstruction,
 } from "../../packages/hesperia/src/client.ts";
-import { acquireServerRenderSessionLifetime } from "../../packages/hesperia/src/runtime/host.ts";
+import {
+  acquireServerRenderSessionLifetime,
+  captureDormantMutationTask,
+  prepareDormantMutationTask,
+  readResumeCapture,
+  resumeNodeKey,
+  setResumeIdentity,
+  type ComponentResumeRecord,
+} from "../../packages/hesperia/src/runtime/host.ts";
 import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
 import {
+  componentResumeDescriptor,
   defineComponent,
   instantiateComponent,
   prepareComponent,
@@ -66,6 +76,18 @@ import {
 import { createRuntimeRoot, element } from "../../packages/hesperia/src/runtime/dom.ts";
 import { createNativeModuleEntryBridge } from "../../packages/hesperia/src/runtime/native-owner.ts";
 import { prepareQueryResultPolicy } from "../../packages/hesperia/src/runtime/query-transfer.ts";
+import {
+  canonicalProgressiveFrameText,
+  createProgressiveProtocolSession,
+  PROGRESSIVE_DIGEST_ALGORITHM,
+  progressiveNativeOutputDigest,
+} from "../../packages/hesperia/src/runtime/progressive-protocol.ts";
+import {
+  createProgressiveResumeGraphArenaV1,
+  createResumeGraphEncoderSessionWithRecipes,
+  prepareResumeTree,
+} from "../../packages/hesperia/src/runtime/resume.ts";
+import { nativeProgressivePolicyV1 } from "../../packages/hosting/src/progressive-policy.ts";
 import {
   bootstrapDataBindingRoot,
   createDataApplication,
@@ -4148,6 +4170,669 @@ test("namespace binding adapts frozen reexports without probing ordinary imports
   expect(bindImported(owner, ordinaryNamespace, "namespace")).toBe(ordinaryNamespace);
 
   graph.dispose();
+});
+
+async function openProgressiveMutationReceiver() {
+  const window = new Window({ url: "https://mutation.test/" });
+  const target = window.document.body as unknown as HTMLElement;
+  const root = createRuntimeRoot(target);
+  const responseIdentity = "progressive-mutation";
+  const buildIdentity = "progressive-mutation-build";
+  const renderIdentity = "progressive-mutation-render";
+  const backend = testBackend();
+  const save = createMutation({
+    name: "progressive.save",
+    run: backend.perform<string, string>("progressive.save"),
+    affects: [],
+  });
+  const contract = defineContract({ namespace: "progressive-mutation", operations: { save } });
+  const graph = createGraph({ contract });
+  const marker = withAeolia(graph, contract);
+  const senderGraph = createGraph({ contract });
+  const senderMarker = withAeolia(senderGraph, contract);
+  const senderRoot = createRuntimeRoot(
+    window.document.createElement("section") as unknown as Element,
+  );
+
+  setResumeIdentity(root.context, responseIdentity);
+
+  const makeRange = (slot: string) => {
+    const ownerId = root.owner.identity + "/" + slot;
+    const boundary = new Owner(root.context, root.owner, ownerId);
+    const loading = new Owner(root.context, boundary, ownerId + "/loading");
+    const content = new Owner(root.context, boundary, ownerId + "/content");
+
+    loading.executingBody = false;
+    content.executingBody = false;
+
+    return {
+      boundary: { ownerId, slot, key: resumeNodeKey(boundary, slot) },
+      owner: boundary,
+      loading,
+      content,
+    };
+  };
+  const ranges = [makeRange("async:first"), makeRange("async:second")] as const;
+  const [first, second] = ranges;
+  const senderRange = new Owner(senderRoot.context, senderRoot.owner, first.owner.identity);
+  const sender = new Owner(senderRoot.context, senderRange, first.content.identity);
+  const componentId = "progressive-mutation-page";
+  const captureId = "task";
+  const useId = "progressive.save";
+  const source = resolveProjectorFreeImportedMutationMember(sender, senderMarker, "save");
+
+  if (!source) throw new Error("Missing the actual sender Mutation");
+
+  const capture = structuredClone(
+    captureDormantMutationTask(
+      sender,
+      captureId,
+      componentId,
+      useId,
+      senderMarker,
+      "save",
+      source.construct(),
+    ),
+  );
+
+  await senderRoot.owner.dispose();
+  senderGraph.dispose();
+
+  const record: ComponentResumeRecord = {
+    owner: first.content.identity,
+    parent: first.owner.identity,
+    ancestry: [root.owner.identity, first.owner.identity],
+    componentId,
+    continuationId: "page",
+    captures: [capture],
+    effects: [],
+  };
+  const output = window.document.createElement("button") as unknown as HTMLButtonElement;
+  const sibling = window.document.createElement("p") as unknown as HTMLElement;
+  let preparedTask: ReturnType<typeof marker.save> | undefined;
+  let receiverRecord: ComponentResumeRecord | undefined;
+  let subscribedDuringPreparation = false;
+  let run: ReturnType<ReturnType<typeof marker.save>["run"]> | undefined;
+  let preparations = 0;
+  let resumes = 0;
+  const definition = defineComponent(
+    () => {
+      throw new Error("The Page body must not run on resumption");
+    },
+    {
+      id: componentId,
+      prepareResume(owner, component) {
+        preparations++;
+        prepareDormantMutationTask(
+          owner,
+          component,
+          component,
+          captureId,
+          componentId,
+          useId,
+          marker,
+          "save",
+        );
+        preparedTask = readResumeCapture(owner, component, captureId) as ReturnType<
+          typeof marker.save
+        >;
+        receiverRecord = component;
+        subscribedDuringPreparation = resetSubscribed();
+      },
+      resume(owner, component) {
+        resumes++;
+        const task = readResumeCapture(owner, component, captureId) as ReturnType<
+          typeof marker.save
+        >;
+
+        if (!preparedTask) throw new Error("The Mutation task was not prepared before resume");
+
+        expect(task).toBe(preparedTask);
+        const status = computed(() => task.status());
+
+        owner.onRelease(
+          subscribe(status, (value) => {
+            output.textContent = value;
+          }),
+        );
+        const onClick = () => {
+          run = task.run("retained");
+          void run.then(undefined, () => undefined);
+        };
+
+        output.addEventListener("click", onClick);
+        owner.onRelease(() => output.removeEventListener("click", onClick));
+
+        return output;
+      },
+    },
+  );
+  const siblingRecord: ComponentResumeRecord = {
+    owner: second.content.identity,
+    parent: second.owner.identity,
+    ancestry: [root.owner.identity, second.owner.identity],
+    componentId: "progressive-mutation-sibling",
+    continuationId: "sibling",
+    captures: [],
+    effects: [],
+  };
+  const siblingDefinition = defineComponent(
+    () => {
+      throw new Error("The sibling body must not run on resumption");
+    },
+    { id: siblingRecord.componentId, resume: () => sibling },
+  );
+  const resetVersion = graph.resetVersion;
+
+  if (!Signal.isComputed(resetVersion)) throw new Error("Expected the built Graph reset computed");
+
+  resetVersion.get();
+  const [resetSource] = Signal.subtle.introspectSources(resetVersion);
+
+  if (!Signal.isState(resetSource)) throw new Error("Expected the Graph's actual reset source");
+
+  const resetSubscribed = () => Signal.subtle.introspectSinks(resetSource).includes(resetVersion);
+  const claim = prepareResumeTree(
+    target,
+    { version: 1, identity: responseIdentity, graph: { version: 1, root: null, objects: [] } },
+    [componentResumeDescriptor(definition), componentResumeDescriptor(siblingDefinition)],
+    {},
+    {
+      root,
+      progressive: true,
+      decode(_rendered, owners) {
+        for (const range of ranges)
+          for (const owner of [range.owner, range.loading, range.content])
+            owners.set(owner.identity, owner);
+
+        return [];
+      },
+    },
+  );
+  const hosts = ranges.map(({ boundary, loading, content }) => ({
+    boundary,
+    loadingOwnerId: loading.identity,
+    contentOwnerId: content.identity,
+  }));
+  const asyncBoundaries = hosts.map((host) => ({
+    ...host,
+    parentOwnerId: root.owner.identity,
+    selected: "loading" as const,
+  }));
+  const boundaries = ranges.map(({ boundary }) => boundary);
+  const request = {
+    href: "https://mutation.test/",
+    mountPath: "/",
+    routeId: "/",
+    params: {},
+    querySearch: "",
+  };
+  const closure = (target: "server" | "resume") => ({
+    version: 2 as const,
+    buildIdentity,
+    target,
+    evidenceRef: target,
+    resolverGraphDigest: "sha256-" + "a".repeat(64),
+  });
+  const closureBindings = {
+    version: 1 as const,
+    buildIdentity,
+    serverClosure: closure("server"),
+    resumeClosure: closure("resume"),
+  };
+  const unexpectedSource = (): never => {
+    throw new Error("A Mutation task descriptor must carry only plain graph operands");
+  };
+  const encoder = createResumeGraphEncoderSessionWithRecipes<never>(root.context, () => undefined);
+  const shellDelta = encoder.append(null);
+  const terminals = [encoder.append([record]), encoder.append([siblingRecord])] as const;
+  const arena = createProgressiveResumeGraphArenaV1(responseIdentity, unexpectedSource);
+  const limits = nativeProgressivePolicyV1;
+  let boundaryRejection: Error | undefined;
+  const aborts: unknown[] = [];
+  const protocol = createProgressiveProtocolSession({
+    responseIdentity,
+    buildIdentity,
+    renderIdentity,
+    closureBindings,
+    request,
+    limits,
+    hooks: {
+      prepareShell(frame) {
+        const raw = arena.prepare(frame.graphDelta);
+
+        return {
+          admission: "live",
+          boundaries,
+          asyncBoundaries,
+          boundaryHosts: hosts,
+          preparePublication() {},
+          recheck: () => raw.recheck(),
+          publish: () => raw.publish(),
+          activate: () => claim.activate(),
+          rollback(reason) {
+            raw.discard();
+            claim.rollback(reason);
+          },
+        };
+      },
+      async prepareBoundary(frame, region) {
+        if (!region || !frame.graphDelta) throw new Error("Missing the fulfilled terminal extent");
+
+        const candidate = claim.prepareProgressiveCandidate();
+        const raw = arena.prepare(frame.graphDelta);
+        const delivered = frame.boundary.ownerId === first.owner.identity ? first : second;
+        const materializer = {
+          assertCurrent: () => root.owner.assertActive(),
+          ownerFor: (id: string) => candidate.tree.owners.get(id),
+          native: unexpectedSource,
+          component: unexpectedSource,
+          recipe: unexpectedSource,
+          validateNative: unexpectedSource,
+          validateComponent: unexpectedSource,
+          validateRecipe: unexpectedSource,
+        };
+        const discard = async (reason: unknown) => {
+          try {
+            await candidate.discard(reason);
+          } finally {
+            raw.discard();
+          }
+        };
+
+        try {
+          const incoming = raw.materializeReachable(
+            raw.root,
+            materializer,
+          ) as ComponentResumeRecord[];
+
+          candidate.tree.createProgressiveOwners(incoming);
+          await candidate.tree.prepareProgressiveComponents(incoming);
+
+          return {
+            admission: "live",
+            boundaries: [],
+            asyncBoundaries: [],
+            preparePublication() {},
+            recheck() {
+              raw.recheck();
+              candidate.recheck();
+              if (boundaryRejection) throw boundaryRejection;
+            },
+            publish() {
+              raw.publish();
+              candidate.publish();
+            },
+            activate() {
+              candidate.tree.resumeProgressiveComponents(incoming);
+              const node = candidate.tree.outputs.get(delivered.content.identity);
+
+              expect(node).toBe(delivered === first ? output : sibling);
+              target.append(region);
+            },
+            rollback: discard,
+          };
+        } catch (error) {
+          await discard(error);
+
+          throw error;
+        }
+      },
+      isDescendant: () => false,
+      isErrorViewDescendant: () => false,
+      allowsClientDeferred: () => false,
+      graphObjectCount: () => arena.objectCount,
+      finish() {},
+      abort(reason) {
+        aborts.push(reason);
+      },
+    },
+  });
+  const close = async () => {
+    try {
+      await root.owner.dispose();
+    } finally {
+      graph.dispose();
+      window.close();
+    }
+  };
+
+  try {
+    await protocol.accept(
+      canonicalProgressiveFrameText({
+        kind: "shell",
+        sequence: 0,
+        version: 2,
+        responseIdentity,
+        buildIdentity,
+        renderIdentity,
+        closureBindings,
+        request,
+        graphDelta: shellDelta,
+        boundaries,
+        boundaryHosts: hosts,
+        asyncBoundaries,
+        errorBoundaries: [],
+        inputAllocations: [],
+      }),
+    );
+  } catch (cause) {
+    await close();
+
+    throw cause;
+  }
+
+  return {
+    output,
+    sibling,
+    first: first.content,
+    backend,
+    aborts,
+    resetSubscribed,
+    subscribedDuringPreparation: () => subscribedDuringPreparation,
+    prepared: () => preparedTask,
+    run: () => run,
+    preparations: () => preparations,
+    resumes: () => resumes,
+    firstRead() {
+      if (!receiverRecord) throw new Error("No received component record");
+
+      return readResumeCapture(first.content, receiverRecord, captureId);
+    },
+    publishedOutput: () => claim.outputs.get(first.content.identity),
+    publishedOwner: () => claim.owners.get(first.content.identity),
+    async terminal(sequence: 1 | 2, failure?: Error) {
+      boundaryRejection = failure;
+      const region = window.document.createDocumentFragment() as unknown as DocumentFragment;
+
+      region.append(sequence === 1 ? output : sibling);
+
+      return protocol.accept(
+        canonicalProgressiveFrameText({
+          kind: "boundary-terminal",
+          version: 1,
+          sequence,
+          responseIdentity,
+          boundary: (sequence === 1 ? first : second).boundary,
+          outcome: "fulfilled",
+          declaredBoundaries: [],
+          boundaryHosts: [],
+          asyncBoundaries: [],
+          errorBoundaries: [],
+          inputAllocations: [],
+          graphDelta: terminals[sequence - 1]!,
+          nativeOutputDigest: await progressiveNativeOutputDigest(region, limits),
+        }),
+        region,
+      );
+    },
+    complete: () =>
+      protocol.accept(
+        canonicalProgressiveFrameText({
+          kind: "complete",
+          version: 1,
+          sequence: 3,
+          responseIdentity,
+          registeredCount: 2,
+          terminalCount: 2,
+          objectCount: arena.objectCount,
+          fulfilledCount: 2,
+          failedCount: 0,
+          cancelledCount: 0,
+          clientDeferredCount: 0,
+          digestAlgorithm: PROGRESSIVE_DIGEST_ALGORITHM,
+          digest: protocol.digest,
+        }),
+      ),
+    joinAbort: (reason: unknown) => protocol.abort(reason),
+    dispose: () => root.owner.dispose(),
+    close,
+  };
+}
+
+test("progressive rollovers retain the published Mutation controller and its Owner resources", async () => {
+  const fixture = await openProgressiveMutationReceiver();
+  const add = spyOn(fixture.first.signal, "addEventListener");
+  const remove = spyOn(fixture.first.signal, "removeEventListener");
+  const cleanupReads: unknown[][] = [];
+  let readDuringCleanup: (() => unknown[]) | undefined;
+
+  fixture.first.onRelease(() => {
+    if (readDuringCleanup) cleanupReads.push(readDuringCleanup());
+  });
+
+  try {
+    expect(fixture.resetSubscribed()).toBe(false);
+    await fixture.terminal(1);
+
+    const task = fixture.prepared();
+    const abort = add.mock.calls.find(([type]) => type === "abort")?.[1];
+
+    if (!task || !abort) throw new Error("The published Page did not prepare its actual task");
+
+    expect(fixture.publishedOwner()).toBe(fixture.first);
+    expect(fixture.publishedOutput()).toBe(fixture.output);
+    expect(fixture.resetSubscribed()).toBe(true);
+    expect(task.status()).toBe("idle");
+    fixture.output.click();
+    expect(task.status()).toBe("pending");
+    expect(fixture.backend.calls.map((call) => call.input)).toEqual(["retained"]);
+
+    await fixture.terminal(2);
+    await fixture.complete();
+
+    expect(fixture.sibling.isConnected).toBe(true);
+    expect(fixture.output.isConnected).toBe(true);
+    expect(fixture.publishedOutput()).toBe(fixture.output);
+    expect(fixture.firstRead()).toBe(task);
+    expect(fixture.preparations()).toBe(1);
+    expect(fixture.resumes()).toBe(1);
+    expect(fixture.resetSubscribed()).toBe(true);
+    expect(remove.mock.calls.filter(([, callback]) => callback === abort)).toHaveLength(0);
+    expect(task.status()).toBe("pending");
+    expect(task.pending()).toBe(true);
+    expect(task.value()).toBeUndefined();
+    expect(task.error()).toBeUndefined();
+
+    fixture.backend.resolve(fixture.backend.calls[0]!, "saved");
+    await expect(fixture.run()).resolves.toBe("saved");
+    expect(task.status()).toBe("success");
+    expect(task.value()).toBe("saved");
+    expect(fixture.output.textContent).toBe("success");
+    expect(fixture.backend.calls).toHaveLength(1);
+    readDuringCleanup = () => [task.status(), task.value(), task.pending(), task.error()];
+
+    await fixture.dispose();
+
+    expect(cleanupReads).toEqual([["success", "saved", false, undefined]]);
+
+    for (const read of [task.status, task.value, task.pending, task.error])
+      expect(read).toThrow("was destroyed");
+
+    expect(fixture.resetSubscribed()).toBe(false);
+    expect(remove.mock.calls.filter(([, callback]) => callback === abort)).toHaveLength(1);
+    fixture.output.click();
+    expect(fixture.backend.calls).toHaveLength(1);
+  } finally {
+    add.mockRestore();
+    remove.mockRestore();
+    await fixture.close();
+  }
+});
+
+test("a rejected first progressive Mutation frame retires its resources while the shell Owner survives", async () => {
+  const fixture = await openProgressiveMutationReceiver();
+  const add = spyOn(fixture.first.signal, "addEventListener");
+  const remove = spyOn(fixture.first.signal, "removeEventListener");
+  const failure = new Error("terminal publication recheck rejected");
+
+  try {
+    expect(fixture.resetSubscribed()).toBe(false);
+
+    await expect(fixture.terminal(1, failure)).rejects.toBe(failure);
+    await fixture.joinAbort(failure);
+
+    const task = fixture.prepared();
+    const abort = add.mock.calls.find(([type]) => type === "abort")?.[1];
+
+    if (!task || !abort) throw new Error("The refused frame did not actually prepare a task");
+
+    fixture.first.assertActive();
+    expect(fixture.publishedOwner()).toBe(fixture.first);
+    expect(fixture.publishedOutput()).toBeUndefined();
+    expect(fixture.output.isConnected).toBe(false);
+    expect(fixture.preparations()).toBe(1);
+    expect(fixture.resumes()).toBe(0);
+    expect(fixture.aborts).toEqual([failure]);
+    expect(fixture.subscribedDuringPreparation()).toBe(true);
+    expect(fixture.resetSubscribed()).toBe(false);
+    expect(remove.mock.calls.filter(([, callback]) => callback === abort)).toHaveLength(1);
+    expect(fixture.firstRead).toThrow("A Mutation capture was not prepared for this Owner");
+    expect(() => task.run("unpublished")).toThrow("Task owner is no longer active");
+
+    for (const read of [task.status, task.value, task.pending, task.error])
+      expect(read).toThrow("Task controller was revoked");
+
+    expect(fixture.backend.calls).toHaveLength(0);
+
+    await expect(fixture.terminal(1)).rejects.toThrow("progressive response session is not active");
+
+    expect(fixture.preparations()).toBe(1);
+    expect(fixture.aborts).toEqual([failure]);
+    await fixture.dispose();
+
+    expect(remove.mock.calls.filter(([, callback]) => callback === abort)).toHaveLength(1);
+  } finally {
+    add.mockRestore();
+    remove.mockRestore();
+    await fixture.close();
+  }
+});
+
+test("a checked imported Mutation member admits only its own dormant task", async () => {
+  const window = new Window({ url: "https://mutation.test/" });
+  const runtime = createRuntimeRoot(window.document.body as unknown as Element);
+  const first = new Owner(runtime.owner.context, runtime.owner, "mutation-sender");
+  const peer = new Owner(runtime.owner.context, runtime.owner, "mutation-peer");
+  const backend = testBackend();
+  const mutate = createMutation({
+    name: "adapter.checked-mutation",
+    run: backend.perform<string, string>("adapter.checked-mutation"),
+    affects: [],
+  });
+  const other = createMutation({
+    name: "adapter.other-mutation",
+    run: backend.perform<string, string>("adapter.other-mutation"),
+    affects: [],
+  });
+  const contract = defineContract({
+    namespace: "adapter-checked-mutation",
+    operations: { mutate, other },
+  });
+  const graph = createGraph({ contract });
+  const foreignGraph = createGraph({ contract });
+  const marker = withAeolia(graph, contract);
+  const projected = markImportedApi(graph, contract, () => {
+    throw new Error("A projector must not be called by the checked resolver");
+  });
+
+  try {
+    expect(resolveProjectorFreeImportedMutationMember(first, {}, "mutate")).toBeUndefined();
+    expect(resolveProjectorFreeImportedMutationMember(first, projected, "mutate")).toBeUndefined();
+    expect(resolveProjectorFreeImportedMutationMember(first, marker, "missing")).toBeUndefined();
+
+    const member = resolveProjectorFreeImportedMutationMember(first, marker, "mutate");
+    const peerMember = resolveProjectorFreeImportedMutationMember(peer, marker, "mutate");
+    const otherMember = resolveProjectorFreeImportedMutationMember(first, marker, "other");
+    const foreignMember = resolveProjectorFreeImportedMutationMember(
+      first,
+      withAeolia(foreignGraph, contract),
+      "mutate",
+    );
+
+    if (!member || !peerMember || !otherMember || !foreignMember)
+      throw new Error("Expected actual Owner-bound Mutation members");
+
+    const task = member.construct() as ReturnType<typeof marker.mutate>;
+    const separate = member.construct() as typeof task;
+    const peerTask = peerMember.construct() as typeof task;
+    const resolvedAgain = resolveProjectorFreeImportedMutationMember(first, marker, "mutate");
+
+    if (!resolvedAgain) throw new Error("Expected the same bound Mutation member");
+
+    member.assertDormant(task);
+    resolvedAgain.assertDormant(task);
+    const original = bindImported(first, marker) as typeof marker;
+
+    member.assertDormant(original.mutate());
+    expect(() =>
+      member.assertDormant(Reflect.apply(original.mutate, original, [undefined])),
+    ).toThrow("dormant Owner-bound Mutation task");
+    expect(() => member.assertDormant({ ...task })).toThrow("dormant Owner-bound Mutation task");
+    expect(() => peerMember.assertDormant(task)).toThrow("dormant Owner-bound Mutation task");
+    expect(() => otherMember.assertDormant(task)).toThrow("dormant Owner-bound Mutation task");
+    expect(() => foreignMember.assertDormant(task)).toThrow("dormant Owner-bound Mutation task");
+    expect(task).not.toBe(separate);
+    expect(task.status()).toBe("idle");
+    expect(task.value()).toBeUndefined();
+    expect(peerTask.status()).toBe("idle");
+    expect(backend.calls).toHaveLength(0);
+    expect(() => task.run("body")).toThrow("component body");
+    member.assertDormant(task);
+
+    first.commit();
+    peer.commit();
+    const pending = task.run("held");
+
+    void pending.then(undefined, () => undefined);
+    expect(backend.calls.map((call) => call.input)).toEqual(["held"]);
+    expect(task.pending()).toBe(true);
+    expect(() => member.assertDormant(task)).toThrow("dormant Owner-bound Mutation task");
+    member.assertDormant(separate);
+    await first.dispose();
+
+    expect(first.signal.reason).toMatchObject({ name: "RenderFault", kind: "cancelled" });
+    await expect(pending).rejects.toBe(first.signal.reason);
+    expect(pending.signal.reason).toBe(first.signal.reason);
+    expect(backend.calls[0]?.aborted).toBe(true);
+    expect(() => member.construct()).toThrow("no longer active");
+    expect(() => member.assertDormant(separate)).toThrow("no longer active");
+    expect(() => task.status()).toThrow();
+
+    peerMember.assertDormant(peerTask);
+    const next = peerTask.run("peer");
+
+    void next.then(undefined, () => undefined);
+
+    expect(backend.calls.map((call) => call.input)).toEqual(["held", "peer"]);
+    backend.resolve(backend.calls[1]!, "complete");
+    await expect(next).resolves.toBe("complete");
+    expect(peerTask.value()).toBe("complete");
+    expect(() => peerMember.assertDormant(peerTask)).toThrow("dormant Owner-bound Mutation task");
+
+    const beforeReset = peerMember.construct();
+
+    peerMember.assertDormant(beforeReset);
+    await graph.reset();
+    expect(() => peerMember.construct()).toThrow("Mutation member source changed");
+    const afterReset = resolveProjectorFreeImportedMutationMember(peer, marker, "mutate");
+
+    if (!afterReset) throw new Error("Expected an active Mutation member after reset");
+
+    expect(() => afterReset.assertDormant(beforeReset)).toThrow(
+      "dormant Owner-bound Mutation task",
+    );
+    afterReset.assertDormant(afterReset.construct());
+    expect(backend.calls).toHaveLength(2);
+  } finally {
+    try {
+      await runtime.owner.dispose();
+    } finally {
+      graph.dispose();
+      foreignGraph.dispose();
+      window.close();
+    }
+  }
 });
 
 test("a task controller cancellation aborts the adapted Aeolia mutation run", () => {

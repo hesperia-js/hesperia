@@ -321,7 +321,7 @@ export async function verifyInstalledQueryResult(
         });
 
         try {
-          assert.equal(local.status(), 200);
+          assert.equal(local.status(), 200, "Mounted Query cold GET /local-only");
           const html = await local.text();
 
           assert.ok(!html.includes("server-only-raw") && !html.includes("server-only-result"));
@@ -340,7 +340,7 @@ export async function verifyInstalledQueryResult(
       });
 
       assert.ok(response, `${item.mode}: missing document response`);
-      assert.equal(response.status(), 200);
+      assert.equal(response.status(), 200, item.mode + ": mounted Query document");
       await page.waitForFunction(() => document.readyState !== "loading", null, {
         timeout: 15_000,
       });
@@ -1139,6 +1139,13 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
   const errors: Error[] = [];
 
   try {
+    await context.addInitScript(() => {
+      Object.defineProperty(window, Symbol.for("hesperia.q15.return-command"), {
+        configurable: true,
+        value: "installed-q15-return",
+      });
+    });
+
     const page = await context.newPage();
 
     page.on("pageerror", (error) => errors.push(error));
@@ -1193,11 +1200,186 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(initial.available, true);
     assert.deepEqual(initial.commit, { hasValue: true, valueUndefined: true });
 
-    await page.locator("#page-query-away").click({ timeout: 15_000 });
-    await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
-    assert.equal(await node.evaluate((element) => element.isConnected), false);
-    await page.locator("#page-query-return").click({ timeout: 15_000 });
-    await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+    const entry = await node
+      .evaluateHandle((owner) => {
+        const navigation = (
+          window as Window & { navigation?: EventTarget & { currentEntry?: { key: string } } }
+        ).navigation;
+        const physical = navigation?.currentEntry?.key;
+        const getState = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+        const readLogical = () => {
+          const stored = getState?.call(history)?.__hesperiaHistory;
+
+          return stored?.version === 2 &&
+            typeof stored.trackerId === "string" &&
+            typeof stored.id === "number" &&
+            Number.isSafeInteger(stored.id)
+            ? { tracker: stored.trackerId, id: stored.id }
+            : undefined;
+        };
+        const logical = readLogical();
+        const commandKey = Symbol.for("hesperia.q15.return-command");
+        const snapshotKey = Symbol.for("hesperia.q15.return-snapshot");
+        const readObservation = () => {
+          const descriptor = Object.getOwnPropertyDescriptor(window, snapshotKey);
+
+          return descriptor && Object.hasOwn(descriptor, "value")
+            ? (descriptor.value as {
+                mode: "navigation" | "history";
+                rows: readonly object[];
+                capped: boolean;
+              })
+            : undefined;
+        };
+        const adapterMode = readObservation()?.mode ?? null;
+        const retainedAuthorState: unknown = adapterMode === "history" ? history.state : undefined;
+        const arm = (part: "away" | "return") =>
+          Object.defineProperty(window, commandKey, {
+            configurable: true,
+            value: [part, logical?.tracker ?? "", logical?.id ?? ""].join("\n"),
+          });
+        let fallbackAuthorState: "same" | "different" | "not-comparable" | "unobserved" =
+          "unobserved";
+        const primitive = (value: unknown): boolean =>
+          value === null || (typeof value !== "object" && typeof value !== "function");
+        const signals: {
+          kind: string;
+          canIntercept?: boolean;
+          sameDestination?: boolean | null;
+          error?: string;
+        }[] = [];
+        const observe = (event: Event) => {
+          if (
+            adapterMode === "history" &&
+            fallbackAuthorState === "unobserved" &&
+            event instanceof PopStateEvent
+          ) {
+            const delivered: unknown = event.state;
+
+            fallbackAuthorState =
+              primitive(retainedAuthorState) && primitive(delivered)
+                ? Object.is(retainedAuthorState, delivered)
+                  ? "same"
+                  : "different"
+                : "not-comparable";
+          }
+
+          if (signals.length === 12) return;
+
+          if (event.type === "navigate") {
+            const { navigationType, canIntercept, destination } = event as Event & {
+              navigationType?: string;
+              canIntercept?: boolean;
+              destination?: { key: string };
+            };
+            const key = destination?.key;
+
+            if (navigationType === "traverse")
+              signals.push({
+                kind: "traverse",
+                canIntercept,
+                sameDestination: key && physical ? key === physical : null,
+              });
+          } else if (event.type === "navigateerror") {
+            const error = event instanceof ErrorEvent ? event.error : undefined;
+            const name = error instanceof Error ? error.name : undefined;
+
+            signals.push({
+              kind: "navigateerror",
+              error: name === "AbortError" || name === "RenderFault" ? name : "other",
+            });
+          } else signals.push({ kind: event.type });
+        };
+        const events = ["navigate", "currententrychange", "navigatesuccess", "navigateerror"];
+
+        arm("away");
+
+        return {
+          start() {
+            arm("return");
+
+            for (const event of events) navigation?.addEventListener(event, observe);
+
+            window.addEventListener("popstate", observe);
+          },
+          stop() {
+            for (const event of events) navigation?.removeEventListener(event, observe);
+
+            window.removeEventListener("popstate", observe);
+
+            Reflect.deleteProperty(window, commandKey);
+            Reflect.deleteProperty(window, snapshotKey);
+          },
+          snapshot() {
+            const current = readLogical();
+            const observation = readObservation();
+
+            return {
+              navigationAvailable: navigation !== undefined,
+              adapterMode,
+              trace: observation?.rows ?? null,
+              traceCapped: observation?.capped ?? false,
+              fallbackAuthorState: adapterMode === "history" ? fallbackAuthorState : null,
+              sameDocument: owner.ownerDocument === document,
+              sameLogicalEntry:
+                current && logical
+                  ? current.tracker === logical.tracker && current.id === logical.id
+                  : null,
+              originalConnected: owner.isConnected,
+              originalMounted: owner === document.getElementById("page-query-owner"),
+              signals,
+            };
+          },
+        };
+      })
+      .catch(() => undefined);
+    let handlerSeen = false;
+    let documentLoaded = false;
+    const observeHandler = (message: ConsoleMessage): void => {
+      if (message.text() === "q15-page-return-handler") handlerSeen = true;
+    };
+    const observeDocument = (): void => {
+      documentLoaded = true;
+    };
+
+    try {
+      await page.locator("#page-query-away").click({ timeout: 15_000 });
+      await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
+      assert.equal(await node.evaluate((element) => element.isConnected), false);
+      await entry?.evaluate((probe) => probe.start()).catch(() => undefined);
+      page.on("console", observeHandler);
+      page.on("domcontentloaded", observeDocument);
+
+      try {
+        await page.locator("#page-query-return").click({ timeout: 15_000 });
+        await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+      } catch (cause) {
+        try {
+          const snapshot = await entry?.evaluate((probe) => probe.snapshot()).catch(() => null);
+          const pathname = new URL(page.url()).pathname;
+
+          console.error(
+            "Q15_PAGE_RETURN",
+            JSON.stringify({
+              handlerSeen,
+              documentLoaded,
+              route: pathname === "/" ? "root" : pathname === "/local-only" ? "away" : "other",
+              pageErrors: Math.min(errors.length, 12),
+              snapshot: snapshot ?? null,
+            }),
+          );
+        } catch {
+          // Keep the original click or inspector failure if diagnostics cannot be read.
+        }
+
+        throw cause;
+      }
+    } finally {
+      page.off("console", observeHandler);
+      page.off("domcontentloaded", observeDocument);
+      await entry?.evaluate((probe) => probe.stop()).catch(() => undefined);
+      await entry?.dispose().catch(() => undefined);
+    }
 
     const fresh = await inspect();
 
@@ -1283,9 +1465,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-stop").click({ timeout: 15_000 });
     await page.locator("#page-query-owner").waitFor({ state: "detached", timeout: 15_000 });
     await page.locator("#page-query-final").click({ timeout: 15_000 });
-    const retired = JSON.parse(
-      (await page.locator("#page-query-prepared").textContent()) ?? "null",
-    );
+    const retired = JSON.parse((await page.locator("#page-query-retired").textContent()) ?? "null");
 
     assert.equal(retired.mounts, 1);
     assert.equal(retired.cleanups, 1);
