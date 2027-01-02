@@ -266,12 +266,24 @@ test("rest captures preserve decoded segments and greedy prefix matches", () => 
     resolve(root, "files/[[...parts]]/edit/+not-found.tsx"),
     resolve(root, "reports/[...parts]/[[period]]/show/[id]/+page.tsx"),
     resolve(root, "logs/[[...parts]]/by/[[day]]/show/[id]/+page.tsx"),
+    resolve(root, "x/[...parts]/edit/[[lang]]/+page.tsx"),
   ]);
 
   const page = matchRoute(manifest, new URL("https://example.test/files/a%2Fb/edit/edit"))!;
 
   expect(page.params).toStrictEqual({ parts: ["a/b"], id: "edit" });
   expect(Object.isFrozen(page.params.parts)).toBe(true);
+
+  expect(
+    matchRoute(manifest, new URL("https://example.test/files/a/edit/42"))!.params,
+  ).toStrictEqual({ parts: ["a"], id: "42" });
+  expect(matchRoute(manifest, new URL("https://example.test/files"))).toBeNull();
+  expect(matchRoute(manifest, new URL("https://example.test/files/a/view/42"))).toBeNull();
+
+  expect(matchRoute(manifest, new URL("https://example.test/x/a/edit"))!.params).toStrictEqual({
+    parts: ["a"],
+  });
+  expect(matchRoute(manifest, new URL("https://example.test/x/a"))).toBeNull();
 
   const fallback = matchNotFound(
     manifest,
@@ -309,6 +321,7 @@ test("terminal rest matching does not read an inherited pattern index", () => {
   const segments = manifest.routes[0]!.segments;
   const url = new URL(`https://example.test/guard/${middle}/last`);
   const previous = Object.getOwnPropertyDescriptor(Array.prototype, "64");
+  const previousLength = Array.prototype.length;
   let ordinary: ReturnType<typeof matchRoute>;
 
   try {
@@ -327,9 +340,14 @@ test("terminal rest matching does not read an inherited pattern index", () => {
   } finally {
     if (previous) Object.defineProperty(Array.prototype, "64", previous);
     else Reflect.deleteProperty(Array.prototype, "64");
+
+    Array.prototype.length = previousLength;
   }
 
   expect(ordinary?.params).toStrictEqual({ parts: ["last"] });
+
+  expect(Object.getOwnPropertyDescriptor(Array.prototype, "64")).toStrictEqual(previous);
+  expect(Array.prototype.length).toBe(previousLength);
 });
 
 test("ordinary not-found rest retains inherited prefix lookup behavior", () => {
@@ -337,6 +355,7 @@ test("ordinary not-found rest retains inherited prefix lookup behavior", () => {
   const manifest = scanRouteFiles(root, [resolve(root, "guard/[[...parts]]/edit/+not-found.tsx")]);
   const url = new URL("https://example.test/guard/" + Array(63).fill("a").join("/"));
   const previous = Object.getOwnPropertyDescriptor(Array.prototype, "64");
+  const previousLength = Array.prototype.length;
   let reads = 0;
   let result: ReturnType<typeof matchNotFound>;
 
@@ -353,10 +372,15 @@ test("ordinary not-found rest retains inherited prefix lookup behavior", () => {
   } finally {
     if (previous) Object.defineProperty(Array.prototype, "64", previous);
     else Reflect.deleteProperty(Array.prototype, "64");
+
+    Array.prototype.length = previousLength;
   }
 
   expect(reads).toBe(1);
   expect(result?.params.parts).toStrictEqual(Array(63).fill("a"));
+
+  expect(Object.getOwnPropertyDescriptor(Array.prototype, "64")).toStrictEqual(previous);
+  expect(Array.prototype.length).toBe(previousLength);
 });
 
 test("repeated parameter names, invalid segments, and paths outside the source root fail closed", async () => {
