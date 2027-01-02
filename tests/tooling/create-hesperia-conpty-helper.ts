@@ -530,6 +530,48 @@ export function classifyCreatorCliProbe(
   return { interrupt, probe: "armed-matched" };
 }
 
+export function classifyCreatorCliExitProbe(
+  input: CreatorCliInterruptEvidence & { readonly arm: unknown },
+): "hook-unobserved" | "predicate-refused" | "write-succeeded" | "write-threw" | "unknown" {
+  // The legacy invalid marker also covers a failed write. The exit verdict has its own binding.
+  const parent = checkedCreatorCliParent({ ...input, ambiguous: false });
+  const arm = privateRecord(input.arm);
+  const evidence = privateRecord(parent?.callbackExit);
+
+  if (
+    !parent ||
+    typeof parent.fragment !== "string" ||
+    !parent.fragment.startsWith(
+      `${input.runId}-bun-tests-${input.invocation}-hits-${parent.childPid}-`,
+    ) ||
+    typeof parent.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(parent.sha256) ||
+    !arm ||
+    Object.keys(arm).length !== 4 ||
+    arm.nonce !== input.nonce ||
+    arm.pid !== parent.childPid ||
+    arm.parentPid !== input.wrapperPid ||
+    !processId(arm.installerPid) ||
+    arm.installerPid === arm.pid ||
+    arm.installerPid === arm.parentPid ||
+    !evidence ||
+    Object.keys(evidence).length !== 3 ||
+    evidence.nonce !== input.nonce ||
+    evidence.installerPid !== arm.installerPid
+  ) {
+    return "unknown";
+  }
+
+  const verdict = evidence.verdict;
+
+  return verdict === "hook-unobserved" ||
+    verdict === "predicate-refused" ||
+    verdict === "write-succeeded" ||
+    verdict === "write-threw"
+    ? verdict
+    : "unknown";
+}
+
 function readCreatorCliEvidence(path: string): unknown {
   try {
     return JSON.parse(readFileSync(path, "utf8"));
@@ -594,7 +636,9 @@ function readCreatorCliProbe(
   nonce: string | undefined,
   matched: CreatorConptyReceipt | undefined,
   fallback: string,
-): ReturnType<typeof classifyCreatorCliProbe> {
+): ReturnType<typeof classifyCreatorCliProbe> & {
+  readonly exitProbe: ReturnType<typeof classifyCreatorCliExitProbe> | "exit-unavailable";
+} {
   const invocation = matched?.checkedInvocation;
   const exitCode = matched?.result?.exitCode;
 
@@ -607,10 +651,10 @@ function readCreatorCliProbe(
     typeof exitCode !== "number" ||
     !/^creator-cli-[1-9][0-9]*-[0-9a-f-]{36}$/u.test(invocation)
   ) {
-    return { interrupt: "unknown", probe: "unknown" };
+    return { interrupt: "unknown", probe: "unknown", exitProbe: "exit-unavailable" };
   }
 
-  return classifyCreatorCliProbe({
+  const evidence = {
     invocation,
     nonce,
     wrapperPid: matched.wrapperPid,
@@ -622,7 +666,9 @@ function readCreatorCliProbe(
     callback: readCreatorCliEvidence(readyPath + ".cli-interrupt"),
     sample: readCreatorCliEvidence(readyPath + ".fallback-interrupt"),
     ambiguous: readCreatorCliEvidence(readyPath + ".cli-interrupt-invalid") !== undefined,
-  });
+  };
+
+  return { ...classifyCreatorCliProbe(evidence), exitProbe: classifyCreatorCliExitProbe(evidence) };
 }
 
 export async function runCreatorWithConpty(input: {
@@ -947,7 +993,7 @@ export async function runCreatorWithConpty(input: {
 
       writeSync(2, fields.join(" ") + "\n");
 
-      const { probe } = readCreatorCliProbe(
+      const { probe, exitProbe } = readCreatorCliProbe(
         input.readyPath,
         profile,
         input.env.HESPERIA_COVERAGE_RUN_ID,
@@ -956,7 +1002,7 @@ export async function runCreatorWithConpty(input: {
         fallback,
       );
 
-      writeSync(2, "HESPERIA_CREATOR_ARM_PROBE " + probe + "\n");
+      writeSync(2, "HESPERIA_CREATOR_ARM_PROBE " + probe + " exit=" + exitProbe + "\n");
     } catch {
       // Diagnostic failure must preserve the original transport outcome.
     }

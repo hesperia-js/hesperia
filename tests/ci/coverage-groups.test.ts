@@ -25,7 +25,9 @@ import {
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
 import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
+import { classifyCreatorCallbackExit } from "../../scripts/ci/coverage-installed-cli.ts";
 import {
+  classifyCreatorCliExitProbe,
   classifyCreatorCliInterrupt,
   classifyCreatorCliProbe,
 } from "../tooling/create-hesperia-conpty-helper.ts";
@@ -364,6 +366,7 @@ interface ObservedProgress {
     | "routing-phase";
   readonly creatorCancellation?: string;
   readonly creatorArmProbe?: string;
+  readonly creatorCallbackExit?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
   readonly creatorSourceSet?: {
@@ -651,6 +654,108 @@ test("Creator ConPTY interrupt evidence binds the checked CLI and fallback sampl
   }
 
   const arm = { nonce, parentPid: 10, pid: 20, installerPid: 30 };
+  const loc = { start: { line: 226, column: 34 }, end: { line: 226, column: 48 } };
+  const cli = {
+    f: { "14": 1 },
+    fnMap: { "14": { name: "(anonymous_14)", decl: loc, loc } },
+    inputSourceMap: {
+      version: 3,
+      sources: ["cli.ts"],
+      names: [],
+      mappings: "",
+      sourcesContent: ["\n".repeat(225) + '  const onInterrupt = (): void => stop("SIGINT");'],
+    },
+  };
+  const snapshot = { nonce, installerSpawns: 1, installerPid: 30, write: "write-threw" };
+  const checkedExitParent = {
+    ...parent,
+    fragment: `12345-bun-tests-${invocation}-hits-20-0-cb01b8bb.json`,
+    sha256: "a".repeat(64),
+  };
+
+  for (const verdict of ["write-succeeded", "write-threw", "predicate-refused"] as const) {
+    const observed = classifyCreatorCallbackExit(cli, { ...snapshot, write: verdict }, nonce);
+
+    expect(observed).toEqual({ nonce, installerPid: 30, verdict });
+    expect(
+      classifyCreatorCliExitProbe({
+        ...input,
+        arm,
+        parent: { ...checkedExitParent, callbackExit: observed },
+        ambiguous: verdict === "write-threw",
+      }),
+    ).toBe(verdict);
+  }
+
+  expect(
+    classifyCreatorCallbackExit(
+      { ...cli, f: { "14": 0 } },
+      { ...snapshot, write: "unobserved" },
+      nonce,
+    ),
+  ).toEqual({ nonce, installerPid: 30, verdict: "hook-unobserved" });
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, write: "unobserved" }, nonce)?.verdict,
+  ).toBe("unknown");
+  expect(classifyCreatorCallbackExit({ ...cli, f: { "14": 0 } }, snapshot, nonce)?.verdict).toBe(
+    "unknown",
+  );
+  expect(classifyCreatorCallbackExit({ ...cli, fnMap: {} }, snapshot, nonce)?.verdict).toBe(
+    "unknown",
+  );
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, installerSpawns: 2 }, nonce),
+  ).toBeUndefined();
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, nonce: invocation }, nonce),
+  ).toBeUndefined();
+
+  for (const end of [undefined, null, { line: 227, column: 48 }, { line: 226, column: 49 }]) {
+    const callback = {
+      ...cli.fnMap["14"],
+      loc: { start: loc.start, ...(end === undefined ? {} : { end }) },
+    };
+    const result = classifyCreatorCallbackExit(
+      { ...cli, fnMap: { "14": callback } },
+      snapshot,
+      nonce,
+    );
+
+    expect(result).toEqual({ nonce, installerPid: 30, verdict: "unknown" });
+  }
+
+  const exitEvidence = { nonce, installerPid: 30, verdict: "write-threw" };
+
+  expect(
+    classifyCreatorCliExitProbe({
+      ...input,
+      arm,
+      parent: { ...parent, callbackExit: exitEvidence },
+    }),
+  ).toBe("unknown");
+
+  for (const bad of [
+    {},
+    { ...exitEvidence, nonce: invocation },
+    { ...exitEvidence, installerPid: 31 },
+    { ...exitEvidence, raw: "unapproved" },
+  ]) {
+    expect(
+      classifyCreatorCliExitProbe({
+        ...input,
+        arm,
+        parent: { ...checkedExitParent, callbackExit: bad },
+      }),
+    ).toBe("unknown");
+  }
+
+  expect(
+    classifyCreatorCliExitProbe({
+      ...input,
+      arm,
+      parent: { ...checkedExitParent, childPid: 21, callbackExit: exitEvidence },
+    }),
+  ).toBe("unknown");
   const armed = { ...input, arm };
 
   expect(classifyCreatorCliProbe(armed)).toEqual({
@@ -912,6 +1017,50 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
           ?.creatorCancellation,
       ).toBe(fields);
     }
+  }
+
+  for (const [v4Line, suffix, expected] of [
+    [unknownV4, "hook-unobserved", "hook-unobserved"],
+    [unknownV4, "predicate-refused", "predicate-refused"],
+    [unknownV4, "write-threw", "write-threw"],
+    [unknownV4, "write-succeeded", "write-succeeded"],
+    [unknownV4, "unknown", "unknown"],
+    [unknownV4, "exit-unavailable", "exit-unavailable"],
+    [matchedV4, "write-threw", undefined],
+    [unknownV4, "write-threw exit=write-succeeded", undefined],
+    [unknownV4, "unapproved/path", undefined],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const arm = v4Line === matchedV4 ? "armed-matched" : "armed-missing";
+    const evidence = probeLine(arm).replace("\r\n", " exit=" + suffix + "\r\n");
+    const input = encoder.encode(start + v4Line + evidence + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+
+    const row = control.observations().find((item) => item.ordinaryCoverageProgress === "failure");
+
+    expect(row?.creatorCallbackExit).toBe(expected);
+    expect(row?.creatorCancellation).toBe(
+      v4Line.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length),
+    );
+  }
+
+  const callbackLine = probeLine("armed-missing").replace("\r\n", " exit=write-threw\r\n");
+
+  for (const [source, channel] of [
+    [start + unknownV4 + callbackLine + failure, "stdout"],
+    [start + unknownV4 + callbackLine + "(fail) wrong title\n", "stderr"],
+    [start + unknownV4 + callbackLine.repeat(2) + failure, "stderr"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(source);
+
+    expect(await readObservedBytes((stream) => control.observe(stream, channel), input, 1)).toEqual(
+      input,
+    );
+    expect(control.observations().some((row) => row.creatorCallbackExit !== undefined)).toBe(false);
   }
 
   const foreign = marker

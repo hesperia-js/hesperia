@@ -113,7 +113,21 @@ const creatorSourceSetReasons = ["unexpected", "missing", "duplicate", "identity
 
 type CreatorSourceSetReason = (typeof creatorSourceSetReasons)[number];
 
+type CreatorCallbackExitVerdict =
+  | "hook-unobserved"
+  | "predicate-refused"
+  | "write-succeeded"
+  | "write-threw"
+  | "unknown";
+
+interface CreatorCallbackExit {
+  readonly nonce: string;
+  readonly installerPid: number;
+  readonly verdict: CreatorCallbackExitVerdict;
+}
+
 interface CreatorChildReceipt {
+  readonly callbackExit?: CreatorCallbackExit;
   readonly format: "hesperia-creator-cli-capture";
   readonly version: 1;
   readonly runId: string;
@@ -1427,6 +1441,28 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
 
       // Preserve the checked spawn edge before the private child receipt is retired.
       const inherited = input.stdin === "inherit";
+      const exitProbe = receipt.callbackExit;
+      const callbackExit =
+        process.platform === "win32" &&
+        inherited &&
+        expectedCommand === "admitted" &&
+        input.wrapperNonce !== undefined &&
+        isRecord(exitProbe) &&
+        Object.keys(exitProbe).length === 3 &&
+        exitProbe.nonce === input.wrapperNonce &&
+        Number.isSafeInteger(exitProbe.installerPid) &&
+        exitProbe.installerPid > 0 &&
+        (exitProbe.verdict === "hook-unobserved" ||
+          exitProbe.verdict === "predicate-refused" ||
+          exitProbe.verdict === "write-succeeded" ||
+          exitProbe.verdict === "write-threw" ||
+          exitProbe.verdict === "unknown")
+          ? {
+              nonce: input.wrapperNonce,
+              installerPid: exitProbe.installerPid,
+              verdict: exitProbe.verdict,
+            }
+          : undefined;
       const scope = dirname(configuration.profilePath);
       const call = {
         runId: profile.runId,
@@ -1436,6 +1472,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
         command: expectedCommand,
         inherited,
         ...(input.wrapperNonce === undefined ? {} : { wrapperNonce: input.wrapperNonce }),
+        ...(callbackExit === undefined ? {} : { callbackExit }),
         exitCode: receipt.naturalExitCode,
         fragment: basename(receipt.hitArtifactPath),
         sha256: receipt.hitArtifactSha256,
@@ -1938,6 +1975,53 @@ function creatorChildConfiguration(): CreatorChildConfiguration | undefined {
   }
 }
 
+/** @internal Read the exact authored SIGINT callback, independently of the fixture write. */
+export function classifyCreatorCallbackExit(
+  cli: Pick<CoverageFile, "f" | "fnMap" | "inputSourceMap">,
+  snapshot: unknown,
+  nonce: string | undefined,
+): CreatorCallbackExit | undefined {
+  if (
+    !nonce ||
+    !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(nonce) ||
+    !isRecord(snapshot) ||
+    Object.keys(snapshot).length !== 4 ||
+    snapshot.nonce !== nonce ||
+    snapshot.installerSpawns !== 1 ||
+    typeof snapshot.installerPid !== "number" ||
+    !Number.isSafeInteger(snapshot.installerPid) ||
+    snapshot.installerPid <= 0
+  ) {
+    return undefined;
+  }
+
+  const source = cli.inputSourceMap?.sourcesContent?.[0]?.split("\n")[225];
+  const callbacks = Object.entries(cli.fnMap).filter(
+    ([, callback]) =>
+      callback.loc.start.line === 226 &&
+      callback.loc.start.column === 34 &&
+      callback.loc.end?.line === 226 &&
+      callback.loc.end.column === 48,
+  );
+  const hits = callbacks.length === 1 ? cli.f[callbacks[0]![0]] : undefined;
+  let verdict: CreatorCallbackExitVerdict = "unknown";
+
+  if (source === '  const onInterrupt = (): void => stop("SIGINT");') {
+    if (hits === 0 && snapshot.write === "unobserved") verdict = "hook-unobserved";
+
+    if (
+      hits === 1 &&
+      (snapshot.write === "predicate-refused" ||
+        snapshot.write === "write-succeeded" ||
+        snapshot.write === "write-threw")
+    ) {
+      verdict = snapshot.write;
+    }
+  }
+
+  return { nonce, installerPid: snapshot.installerPid, verdict };
+}
+
 function installCreatorChildCapture(): void {
   const configuration = creatorChildConfiguration();
   const state: CreatorCaptureState = {
@@ -1994,6 +2078,7 @@ function installCreatorChildCapture(): void {
 
     let hitArtifactPath: string | undefined;
     let hitArtifactSha256: string | undefined;
+    let callbackExit: CreatorCallbackExit | undefined;
 
     if (state.errors.length === 0 && state.profile) {
       try {
@@ -2096,6 +2181,22 @@ function installCreatorChildCapture(): void {
           sourcePopulation: state.profile.sourcePopulation,
         });
         hitArtifactSha256 = sha256(readFileSync(hitArtifactPath));
+
+        if (process.platform === "win32" && configuration.expectedCommand === "admitted") {
+          const cli = captured.get(canonicalPath(configuration.expectedEntryPath));
+
+          if (cli) {
+            try {
+              callbackExit = classifyCreatorCallbackExit(
+                cli,
+                Reflect.get(globalThis, Symbol.for("hesperia.creator.callback-exit")),
+                process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE,
+              );
+            } catch {
+              // An unreadable diagnostic must leave the checked child receipt usable.
+            }
+          }
+        }
       } catch (error) {
         recordCaptureError(error);
       }
@@ -2117,6 +2218,7 @@ function installCreatorChildCapture(): void {
         processArgv: [...process.argv],
         bunArgv: [...Bun.argv],
         naturalExitCode,
+        ...(callbackExit === undefined ? {} : { callbackExit }),
         capturedSources: [...state.capturedSources].sort(),
         captureErrors: [...state.errors],
         ...(firstCaptureErrorStage ? { captureErrorStage: firstCaptureErrorStage } : {}),

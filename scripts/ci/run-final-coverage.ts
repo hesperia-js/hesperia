@@ -816,7 +816,7 @@ export function ordinaryCoverageProgress(
   const cancellationMarker = /^\s*HESPERIA_CREATOR_CANCEL/u;
   const creatorArmMarker = /^\s*HESPERIA_CREATOR_ARM_PROBE/u;
   const creatorArmRecord =
-    /^HESPERIA_CREATOR_ARM_PROBE (unknown|arm-unconfirmed|armed-missing|armed-rejected|armed-matched)$/u;
+    /^HESPERIA_CREATOR_ARM_PROBE (unknown|arm-unconfirmed|armed-missing|armed-rejected|armed-matched)(?: exit=(hook-unobserved|predicate-refused|write-succeeded|write-threw|unknown|exit-unavailable))?$/u;
   const creatorReceiptRefusal =
     /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?(?: \[source-set invocation=([1-9]|1[0-9]) command=(metadata|refused|admitted) sourceIndex=([0-4]) reason=(unexpected|missing|duplicate|identity)\])?$/u;
   const creatorCaptureStages = new Set([
@@ -956,6 +956,7 @@ export function ordinaryCoverageProgress(
     let supportSeen = false;
     let creatorCancellation: string | undefined;
     let creatorArmProbe: string | undefined;
+    let creatorCallbackExit: string | undefined;
     let previousCancellationV4 = false;
     let cancellationRefused = false;
     let cancellationScopeLost = false;
@@ -965,6 +966,7 @@ export function ordinaryCoverageProgress(
     function resetEvidence(): void {
       creatorCancellation = undefined;
       creatorArmProbe = undefined;
+      creatorCallbackExit = undefined;
       previousCancellationV4 = false;
       cancellationRefused = false;
       support = undefined;
@@ -996,6 +998,8 @@ export function ordinaryCoverageProgress(
           last: detail === undefined ? last : undefined,
           creatorCancellation: phase === "failure" ? creatorCancellation : undefined,
           creatorArmProbe: phase === "failure" && creatorCancellation ? creatorArmProbe : undefined,
+          creatorCallbackExit:
+            phase === "failure" && creatorCancellation ? creatorCallbackExit : undefined,
           creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
           creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
           creatorSourceSet: phase === "creator-refusal" ? creatorSourceSet : undefined,
@@ -1078,8 +1082,11 @@ export function ordinaryCoverageProgress(
 
       if (file === cancellationFile && creatorArmMarker.test(displayed)) {
         creatorArmProbe = undefined;
+        creatorCallbackExit = undefined;
 
-        const probe = creatorArmRecord.exec(line)?.[1];
+        const match = creatorArmRecord.exec(line);
+        const probe = match?.[1];
+        const exitProbe = match?.[2];
         const interruptUnknown = creatorCancellation?.endsWith("cliInterrupt=unknown");
 
         if (
@@ -1099,6 +1106,17 @@ export function ordinaryCoverageProgress(
               (probe !== "armed-missing" || interruptUnknown)))
         ) {
           creatorArmProbe = probe;
+
+          if (
+            exitProbe === "exit-unavailable" ||
+            exitProbe === "unknown" ||
+            (creatorCancellation.includes("receipt=match ") &&
+              creatorCancellation.includes("result=1 failure=0 ") &&
+              creatorCancellation.includes("cliSettlement=natural-") &&
+              (exitProbe === "write-succeeded" || interruptUnknown))
+          ) {
+            creatorCallbackExit = exitProbe;
+          }
         }
 
         return;
