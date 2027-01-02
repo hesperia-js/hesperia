@@ -1,4 +1,0 @@
-{
-  "serverDataBinding": "./server-data-binding.ts",
-  "target": { "version": 1, "runtime": "bun", "profile": "hono" }
-}

@@ -298,10 +298,12 @@
       },
       "peerDependencies": {
         "@hesperia/graphql": "1.0.0-alpha.3",
+        "@hesperia/grpc": "1.0.0-alpha.3",
         "typescript": "7.0.2",
       },
       "optionalPeers": [
         "@hesperia/graphql",
+        "@hesperia/grpc",
       ],
     },
   },

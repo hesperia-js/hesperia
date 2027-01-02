@@ -1,11 +1,28 @@
 import type { Component } from "hesperia";
 import * as client from "hesperia/client";
-import { api, messageFor, receipt } from "../../api";
+import { api, messageFor, receipt, recordPanelCleanup } from "../../api";
 
 function Panel(props: Component.Props<{ name: string }>) {
   const view = api.chat(undefined);
   const outcome = client.state("idle");
   const name = props.name();
+
+  client.cleanup(() => {
+    if (typeof window === "undefined") recordPanelCleanup(name);
+  });
+
+  client.effect(() => {
+    if (typeof window === "undefined") return;
+
+    const markers = document.documentElement.dataset;
+
+    markers.channelPanelInstalls = (markers.channelPanelInstalls ?? "") + name + ",";
+
+    return () => {
+      markers.channelPanelDisposals = (markers.channelPanelDisposals ?? "") + name + ",";
+      recordPanelCleanup(name);
+    };
+  });
 
   return (
     <section id={"channel-" + name}>

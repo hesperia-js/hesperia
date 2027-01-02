@@ -1,11 +1,169 @@
 import assert from "node:assert/strict";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { grpcBrowser } from "@hesperia/grpc/browser-build";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
 import { createHonoBunNativeMiddleware } from "@hesperia/hosting/hono/bun";
 import { prepareBuild, writeBuild } from "@hesperia/tooling";
 import { Hono } from "hono";
+
+const startupStarted = performance.now();
+
+/** @param {string} message */
+function writeChannelDiagnostic(message) {
+  try {
+    process.stderr.write(message + "\n");
+  } catch {
+    // A reporting error must not replace the startup error.
+  }
+}
+
+/** @typedef {{ filename: string, digest: string }} ChannelSourceIdentity */
+/** @typedef {{ kind: string, filename?: string, digest?: string }} ChannelEdgeResult */
+
+/** @param {Blob | undefined} blob */
+async function boundedClosureStamp(blob) {
+  if (!blob) return { state: "absent" };
+  if (blob.size > 64 * 1024 * 1024) return { state: "too-large", bytes: blob.size };
+
+  const hash = createHash("sha256");
+  const reader = blob.stream().getReader();
+
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+
+      if (chunk.done) break;
+      hash.update(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return { state: "hashed", bytes: blob.size, sha256: hash.digest("hex") };
+}
+
+/**
+ * @param {string} filename
+ * @param {number} matches
+ * @param {ReadonlyArray<{ index: number, row: ChannelSourceIdentity }>} selected
+ * @param {ReadonlyArray<{ result: ChannelEdgeResult }>} edges
+ * @param {Blob | undefined} producer
+ * @param {Blob} readback
+ */
+async function reportServerInventoryMismatch(
+  filename,
+  matches,
+  selected,
+  edges,
+  producer,
+  readback,
+) {
+  try {
+    const input = basename(filename);
+
+    if (!["registry.js", "from-binary.js", "proto-int64.js"].includes(input)) return;
+
+    const [before, after] = await Promise.all([
+      boundedClosureStamp(producer),
+      boundedClosureStamp(readback),
+    ]);
+    const inventoriesAgree =
+      before.state === "hashed" && after.state === "hashed"
+        ? before.bytes === after.bytes && before.sha256 === after.sha256
+        : null;
+    const [left, right] = selected;
+
+    if (!left || !right) return;
+
+    const files = await Promise.allSettled(
+      selected.map(({ row }) => stat(row.filename, { bigint: true })),
+    );
+    const [leftFile, rightFile] = files;
+    const fileIdentity =
+      leftFile?.status === "fulfilled" &&
+      rightFile?.status === "fulfilled" &&
+      leftFile.value.ino > 0n &&
+      rightFile.value.ino > 0n
+        ? leftFile.value.dev === rightFile.value.dev && leftFile.value.ino === rightFile.value.ino
+          ? "equal"
+          : "distinct"
+        : "unavailable";
+
+    const rowEvidence = selected.map(({ index, row }) => {
+      const firstEdges = [];
+      let edgeCount = 0;
+
+      for (const [edgeIndex, { result }] of edges.entries()) {
+        if (
+          result.kind !== "resolved" ||
+          result.filename !== row.filename ||
+          result.digest !== row.digest
+        )
+          continue;
+
+        edgeCount++;
+        if (firstEdges.length < 2) firstEdges.push(edgeIndex);
+      }
+
+      return { index, edgeCount, firstEdges };
+    });
+
+    writeChannelDiagnostic(
+      "Channel server inventory " +
+        JSON.stringify({
+          input,
+          matches,
+          before,
+          after,
+          inventoriesAgree,
+          rawSpellingEqual: left.row.filename === right.row.filename,
+          lexicalKeyEqual:
+            resolve(left.row.filename).replaceAll("\\", "/").toLowerCase() ===
+            resolve(right.row.filename).replaceAll("\\", "/").toLowerCase(),
+          recordedDigestEqual: left.row.digest === right.row.digest,
+          syncRealpathMatchesInput: selected.map(({ row }) => {
+            try {
+              return realpathSync.native(row.filename) === filename;
+            } catch {
+              return null;
+            }
+          }),
+          fileIdentity,
+          rows: rowEvidence,
+        }),
+    );
+  } catch {
+    writeChannelDiagnostic("Channel server inventory unavailable");
+  }
+}
+
+/** @param {string} event */
+function reportStartup(event) {
+  writeChannelDiagnostic("Channel startup " + event);
+}
+
+/** @param {"create-host-start" | "create-host-complete" | "listener-ready"} checkpoint */
+function reportStartupTiming(checkpoint) {
+  const elapsedMs = Math.round(performance.now() - startupStarted);
+
+  reportStartup(`timing ${checkpoint} elapsedMs=${elapsedMs}`);
+}
+
+/**
+ * @param {unknown} cause
+ * @returns {never}
+ */
+function failStartup(cause) {
+  reportStartup("failure other");
+  throw cause;
+}
+
+reportStartup("phase imports-ready");
 
 const [root, ...extra] = process.argv.slice(2);
 
@@ -25,14 +183,28 @@ function ownDiagnosticField(value, key) {
   return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
 }
 
+reportStartup("phase prepare");
+
 const prepared = await prepareBuild(root).catch(
   /** @param {unknown} cause */
   (cause) => {
+    let firstFailure = "other";
+    let checkingReport;
+
     try {
-      if (
-        cause instanceof Error &&
-        ownDiagnosticField(cause, "message") === "Hesperia checking failed"
-      ) {
+      const failureMessage = ownDiagnosticField(cause, "message");
+      const duplicate =
+        typeof failureMessage === "string" &&
+        /^Duplicate gRPC browser package owner: (@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf) \[directory=(same|distinct|unavailable) issuer=(@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf|non-package|other-package|unobserved) request=(root|codegenv2|wkt|other-subpath|relative|other|unobserved)\]$/u.exec(
+          failureMessage,
+        );
+
+      if (duplicate && duplicate[0] === failureMessage)
+        firstFailure = `duplicate-owner ${duplicate[1]} directory=${duplicate[2]} issuer=${duplicate[3]} request=${duplicate[4]}`;
+
+      if (cause instanceof Error && failureMessage === "Hesperia checking failed") {
+        firstFailure = "checking";
+
         const raw = ownDiagnosticField(cause, "diagnostics");
 
         if (Array.isArray(raw)) {
@@ -202,6 +374,17 @@ const prepared = await prepareBuild(root).catch(
                 end >= start &&
                 end <= 10_000_000;
 
+              if (
+                firstFailure === "checking" &&
+                severity === "error" &&
+                typeof code === "string" &&
+                (codes.has(code) ||
+                  code === "HES-CAPABILITY" ||
+                  code === "HES-CAPABILITY-UNRESOLVED" ||
+                  /^TS[0-9]{1,6}$/u.exec(code)?.[0] === code)
+              )
+                firstFailure = "checking " + code + (positioned ? ` ${start}:${end}` : "");
+
               diagnostics.push({
                 index,
                 stage: "checking",
@@ -221,10 +404,9 @@ const prepared = await prepareBuild(root).catch(
             }
 
             const serialized = JSON.stringify(diagnostics);
-            const report =
-              serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
 
-            process.stderr.write("Channel checking diagnostics " + report + "\n");
+            checkingReport =
+              serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
           }
         }
       }
@@ -232,20 +414,173 @@ const prepared = await prepareBuild(root).catch(
       // Preserve the original checking failure if reporting fails.
     }
 
+    reportStartup("failure " + firstFailure);
+
+    if (checkingReport !== undefined)
+      writeChannelDiagnostic("Channel checking diagnostics " + checkingReport);
+
     throw cause;
   },
 );
 
-const directory = await writeBuild(root, prepared);
-const capture = await readTargetedBuild(directory);
+const preparedClosure =
+  process.platform === "win32" && "serverFiles" in prepared
+    ? prepared.serverFiles.get("closure-evidence.json")
+    : undefined;
+
+reportStartup("phase publish");
+
+const directory = await writeBuild(root, prepared).catch(failStartup);
+
+reportStartup("phase read-capture");
+
+const capture = await readTargetedBuild(directory).catch(failStartup);
+
+reportStartup("phase verify-capture");
 
 assert.ok("deployment" in capture);
 assert.equal(capture.control.kind, "server");
 assert.equal(capture.control.productionTarget.descriptorIdentity, "hesperia.target/bun-hono/1");
+assert.ok("serverFiles" in capture.inventory, "Expected separately captured server assets");
 
-const resource = await createTargetedHost(capture);
+const closure = capture.inventory.serverFiles.get("closure-evidence.json");
+
+assert.ok(closure);
+
+const { buildIdentity, targets } = JSON.parse(await closure.text());
+
+assert.equal(buildIdentity, capture.control.hosting.buildIdentity);
+assert.ok(buildIdentity);
+
+// The copied app has no local installation. Bind owners to the packed workspace above it.
+const peers = new Map();
+
+for (const name of ["@hesperia/grpc", "@connectrpc/connect", "@bufbuild/protobuf"]) {
+  const manifest = await realpath(resolve(dirname(root), "node_modules", name, "package.json"));
+
+  assert.equal(JSON.parse(await readFile(manifest, "utf8")).name, name);
+  peers.set(name, manifest);
+}
+
+const resume = targets.resume.delivered.resolverGraph;
+const required = new Set([
+  "api.ts -> @hesperia/grpc/browser",
+  "api.ts -> @connectrpc/connect",
+  "api.ts -> @bufbuild/protobuf",
+  "service-all_pb.ts -> @bufbuild/protobuf/codegenv2",
+  "service-all_pb.ts -> @bufbuild/protobuf/wkt",
+  "@hesperia/grpc -> @connectrpc/connect",
+  "@hesperia/grpc -> @bufbuild/protobuf",
+  "@connectrpc/connect -> @bufbuild/protobuf",
+]);
+const issuers = new Map([
+  [await realpath(resolve(root, "api.ts")), "api.ts"],
+  [await realpath(resolve(root, "service-all_pb.ts")), "service-all_pb.ts"],
+]);
+
+for (const { observed, result } of resume.edges) {
+  const name = observed.specifier.split("/").slice(0, 2).join("/");
+  const expected = peers.get(name);
+
+  if (!expected) continue;
+  assert.equal(observed.outcome, "resolved");
+  assert.equal(result.kind, "resolved");
+  assert.equal(observed.resolvedFilename, result.filename);
+  assert.equal(observed.resolvedDigest, result.digest);
+  assert.equal(result.provenance.packageName, name);
+  assert.equal(await realpath(result.provenance.packageManifest), expected);
+
+  const from = await realpath(observed.from);
+  const issuer = issuers.get(from);
+
+  if (issuer) required.delete(issuer + " -> " + observed.specifier);
+
+  for (const [owner, manifest] of peers) {
+    const path = relative(dirname(manifest), from);
+
+    if (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep))
+      required.delete(owner + " -> " + observed.specifier);
+  }
+}
+
+assert.deepEqual([...required], [], "Missing installed Channel peer requests");
+
+const inputs = await grpcBrowser().prepareBrowserInputs(resolve(root, "hesperia.config.ts"));
+
+assert.equal(inputs.connectManifest, peers.get("@connectrpc/connect"));
+assert.equal(inputs.protobufManifest, peers.get("@bufbuild/protobuf"));
+assert.equal(inputs.files.length, 3);
+
+for (const input of inputs.files) {
+  assert.ok(input.original === (await readFile(input.filename, "utf8")));
+  assert.ok(input.original !== input.browser);
+
+  for (const role of ["server", "resume"]) {
+    const graph = targets[role].delivered.resolverGraph;
+    const expected = role === "server" ? input.original : input.browser;
+    let matches = 0;
+    let rowIndex = 0;
+    /** @type {Array<{ index: number, row: ChannelSourceIdentity }> | undefined} */
+    const duplicateWitness = process.platform === "win32" && role === "server" ? [] : undefined;
+
+    assert.equal(targets[role].buildIdentity, buildIdentity);
+
+    for (const row of graph.sources) {
+      const index = rowIndex++;
+
+      if (basename(row.filename) !== basename(input.filename)) continue;
+      if ((await realpath(row.filename)) !== input.filename) continue;
+      assert.ok(row.source === expected, "Unexpected Channel dependency bytes for " + role);
+      matches++;
+
+      if (duplicateWitness && duplicateWitness.length < 2) duplicateWitness.push({ index, row });
+    }
+
+    if (duplicateWitness && matches > 1) {
+      await reportServerInventoryMismatch(
+        input.filename,
+        matches,
+        duplicateWitness,
+        graph.edges,
+        preparedClosure,
+        closure,
+      );
+    }
+
+    assert.equal(matches, 1, "Expected a single Channel dependency for " + role);
+
+    if (role === "resume") {
+      let reached = false;
+
+      for (const { observed, result } of graph.edges) {
+        if (result.kind !== "resolved" || basename(result.filename) !== basename(input.filename))
+          continue;
+
+        if ((await realpath(result.filename)) !== input.filename) continue;
+        assert.equal(observed.outcome, "resolved");
+        assert.equal(observed.resolvedFilename, result.filename);
+        assert.equal(observed.resolvedDigest, result.digest);
+        assert.ok(result.source === expected, "Unadapted Channel dependency on a browser edge");
+        reached = true;
+      }
+
+      assert.ok(reached, "Unreachable Channel browser dependency " + basename(input.filename));
+    }
+  }
+}
+
+reportStartup("phase create-host");
+
+reportStartupTiming("create-host-start");
+const resource = await createTargetedHost(capture).catch(failStartup);
+
+reportStartupTiming("create-host-complete");
+
 const failures = [];
 let listener;
+let ready = false;
+
+reportStartup("phase bind-listener");
 
 try {
   assert.equal(resource.kind, "server");
@@ -262,6 +597,9 @@ try {
   const origin = new URL(listener.server.url).origin;
 
   process.stdout.write(JSON.stringify({ kind: "channel-resume-listener", origin }) + "\n");
+  ready = true;
+  reportStartupTiming("listener-ready");
+
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let received = false;
 
@@ -276,6 +614,8 @@ try {
 
   if (!received) throw new Error("Channel listener control closed before shutdown");
 } catch (cause) {
+  if (!ready) reportStartup("failure other");
+
   failures.push(cause);
 }
 

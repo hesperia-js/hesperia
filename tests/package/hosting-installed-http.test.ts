@@ -9488,9 +9488,20 @@ if (!anyAdmissionRequested) {
   );
 }
 
-async function runInstalledDataResume(mode: boolean | "channel") {
+function readInstalledChannelStartupPhase(stderr: string): string {
+  const phases = [
+    ...stderr.matchAll(
+      /^Channel startup phase (imports-ready|prepare|publish|read-capture|verify-capture|create-host|bind-listener)\r?(?=\n)/gmu,
+    ),
+  ];
+
+  return phases.at(-1)?.[1] ?? "unobserved";
+}
+
+async function runInstalledDataResume(mode: boolean | "channel" | "channel-idle") {
   const observed = mode === true;
-  const channel = mode === "channel";
+  const channelIdle = mode === "channel-idle";
+  const channel = mode === "channel" || channelIdle;
   const deadlineAt = Date.now() + 200_000;
   const workspace = await getInstalledWorkspace();
 
@@ -9519,7 +9530,9 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   const application = join(
     workspace,
     channel
-      ? "external Native Channel resume app"
+      ? channelIdle
+        ? "external Native Channel idle resume app"
+        : "external Native Channel resume app"
       : observed
         ? "external Native observed Query app"
         : "external Native Query result app",
@@ -9540,7 +9553,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     "api.ts",
     "app.config.ts",
     "app.tsx",
-    "hesperia.config.json",
+    channel ? "hesperia.config.ts" : "hesperia.config.json",
     "server-data-binding.ts",
     "tsconfig.json",
     "src/routes/+page.tsx",
@@ -9579,8 +9592,10 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     const persistent = join(application, "src", "routes", "persistent");
 
     await createTestDirectory(join(persistent, "next"));
+    await createTestDirectory(join(application, "src", "routes", "ended"));
 
     for (const file of [
+      "src/routes/ended/+page.tsx",
       "src/routes/persistent/+layout.tsx",
       "src/routes/persistent/panel.tsx",
       "src/routes/persistent/+page.tsx",
@@ -9593,6 +9608,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   await copyTestFile(join(workspace, driverName), driver);
   await assertNoLocalNodeModules(application);
 
+  const startupStarted = performance.now();
   const listener = Bun.spawn([process.execPath, driver, application], {
     cwd: application,
     stdin: "pipe",
@@ -9614,6 +9630,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   let verification: Promise<void> | undefined;
   let browserClosing: Promise<void> | undefined;
   let stdinClosing: Promise<number> | undefined;
+  let listenerReady = false;
 
   try {
     const { output } = await waitForGuardedPromise(
@@ -9626,12 +9643,13 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     if (!origin) throw new Error("The installed Query listener exited before readiness");
     if (!new URL(origin).port) throw new Error("The installed Query listener has no bound port");
 
+    listenerReady = true;
     browser = await chromium.launch({
       ...browserLaunchOptions("chromium"),
       timeout: Math.max(1, Math.min(20_000, deadlineAt - Date.now())),
     });
     verification = channel
-      ? verifyInstalledChannelResume(browser, origin)
+      ? verifyInstalledChannelResume(browser, origin, channelIdle ? "short" : "default")
       : verifyInstalledQueryResult(browser, origin, observed);
     await waitForGuardedPromise(
       verification,
@@ -9640,6 +9658,24 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     );
   } catch (cause) {
     failures.push(cause);
+
+    if (channel && !listenerReady) {
+      try {
+        console.error(
+          "Installed Channel startup",
+          JSON.stringify({
+            mode: channelIdle ? "idle" : "default",
+            phase: readInstalledChannelStartupPhase(stderr.partial()),
+            elapsedMs: Math.round(performance.now() - startupStarted),
+            exitCode: listener.exitCode,
+            stdout: stdout.progress,
+            stderr: stderr.progress,
+          }),
+        );
+      } catch {
+        // Keep the startup failure and continue with the original cleanup.
+      }
+    }
   }
 
   try {
@@ -9727,6 +9763,30 @@ async function runInstalledDataResume(mode: boolean | "channel") {
       // A reporting failure must not replace the listener or cleanup failures.
     }
 
+    if (channel && !listenerReady) {
+      try {
+        const detail = stderr.partial();
+        const firstFailure =
+          /^Channel startup failure (duplicate-owner (?:@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf) directory=(?:same|distinct|unavailable) issuer=(?:@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf|non-package|other-package|unobserved) request=(?:root|codegenv2|wkt|other-subpath|relative|other|unobserved)|checking(?: (?:TS[0-9]{1,6}|HES-[A-Z0-9_-]{1,96}|EXPORTED_MEMBER_TYPE_UNAVAILABLE)(?: [0-9]{1,8}:[0-9]{1,8})?)?|other)\r?(?=\n)/mu.exec(
+            detail,
+          )?.[1];
+
+        console.error(
+          "Installed Channel startup final",
+          JSON.stringify({
+            mode: channelIdle ? "idle" : "default",
+            phase: readInstalledChannelStartupPhase(detail),
+            exitCode: listener.exitCode,
+            stdout: stdout.progress,
+            stderr: stderr.progress,
+            firstFailure: firstFailure ?? "unobserved",
+          }),
+        );
+      } catch {
+        // Keep the original exception and stderr reporting independent.
+      }
+    }
+
     throw new AggregateError(failures, message, { cause: failures[0] });
   }
 }
@@ -9735,6 +9795,11 @@ if (!anyAdmissionRequested) {
   test(
     "packed Bun Hono resumes a scoped Channel through its mounted Page",
     () => runInstalledDataResume("channel"),
+    240_000,
+  );
+  test(
+    "packed Bun Hono collects the last resumed Channel view under the configured idle policy",
+    () => runInstalledDataResume("channel-idle"),
     240_000,
   );
   test("packed Aeolia transfers scoped values and joins the original iterator", async () => {
