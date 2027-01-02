@@ -6,15 +6,64 @@ import {
   type LanguageClientOptions,
   type ServerOptions,
 } from "vscode-languageclient/node";
+import { ClientRetirement, PendingClientRetirements } from "./client-retirement.ts";
 
-const clients = new Map<string, LanguageClient>();
+class WorkspaceLanguageClient extends LanguageClient {
+  #retirement = new ClientRetirement();
+
+  override start(): Promise<void> {
+    return this.#retirement.start(() => super.start());
+  }
+
+  protected override async createMessageTransports(encoding: string) {
+    try {
+      const transports = await super.createMessageTransports(encoding);
+      const identityFailure = this.#retirement.track(this.serverProcess);
+
+      if (identityFailure) throw identityFailure;
+
+      if (this.#retirement.disposing)
+        throw new Error("The language server transport arrived after disposal began");
+
+      return transports;
+    } catch (error) {
+      const child = this.serverProcess;
+
+      // An admitted launch can finish after the bounded startup wait. Keep the
+      // library's process cleanup for that child and never start its protocol.
+      if (this.#retirement.disposing && child) {
+        this.#retirement.track(child);
+
+        try {
+          await super.stop();
+        } catch (stopError) {
+          throw new AggregateError([error, stopError], "Late language server launch failed");
+        }
+      }
+
+      throw error;
+    } finally {
+      this.#retirement.track(this.serverProcess);
+    }
+  }
+
+  retire(): Promise<void> {
+    return this.#retirement.retire(() => super.dispose());
+  }
+}
+
+const clients = new Map<string, WorkspaceLanguageClient>();
+const pendingRetirements = new PendingClientRetirements();
+let deactivating: Promise<void> | undefined;
 
 /** Start one project-owned Hesperia language server per trusted workspace folder. */
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   if (!vscode.workspace.isTrusted) return;
 
   async function attach(folder: vscode.WorkspaceFolder): Promise<void> {
-    if (clients.has(folder.uri.toString()) || folder.uri.scheme !== "file") return;
+    const key = folder.uri.toString();
+
+    if (deactivating || clients.has(key) || folder.uri.scheme !== "file") return;
 
     let server: string;
 
@@ -103,21 +152,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         },
       },
     };
-    const client = new LanguageClient(
+    const client = new WorkspaceLanguageClient(
       `hesperia:${folder.name}`,
       "Hesperia",
       serverOptions,
       clientOptions,
     );
 
-    clients.set(folder.uri.toString(), client);
+    clients.set(key, client);
 
     try {
       await client.start();
     } catch (error) {
-      clients.delete(folder.uri.toString());
+      if (clients.get(key) === client) clients.delete(key);
 
-      await client.dispose();
+      try {
+        await client.retire();
+      } catch (retirementError) {
+        if (retirementError === error) throw error;
+
+        throw new AggregateError([error, retirementError], "Failed to start and retire Hesperia");
+      }
 
       throw error;
     }
@@ -158,9 +213,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const key = folder.uri.toString();
         const client = clients.get(key);
 
-        clients.delete(key);
+        if (client) {
+          pendingRetirements.remove(client, (error) => {
+            client.error("Failed to retire the removed Hesperia language server", error, false);
+          });
 
-        void client?.dispose();
+          clients.delete(key);
+        }
       }
 
       for (const folder of event.added) void attach(folder);
@@ -184,8 +243,10 @@ function isAuthoredPath(folder: vscode.WorkspaceFolder, filename: string): boole
 }
 
 /** Stop all language servers when the extension host unloads this extension. */
-export async function deactivate(): Promise<void> {
-  await Promise.all([...clients.values()].map((client) => client.dispose()));
+export function deactivate(): Promise<void> {
+  deactivating ??= pendingRetirements.finish(clients.values());
 
   clients.clear();
+
+  return deactivating;
 }
