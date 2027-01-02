@@ -12,8 +12,8 @@ import {
   text,
 } from "../../packages/hesperia/src/runtime/dom.ts";
 import {
+  Owner,
   registerOwnerResourceLifecycle,
-  type Owner,
 } from "../../packages/hesperia/src/runtime/owner.ts";
 
 const windows: Window[] = [];
@@ -633,6 +633,219 @@ describe("browser component lifetimes", () => {
       kind: "cleanup-retirement-cycle",
       incomplete: true,
     });
+  });
+
+  test("disposeSync reports incomplete cleanups even without a thrown callback", async () => {
+    const reports: unknown[] = [];
+    let app!: ReturnType<typeof mount>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => app.dispose());
+
+      client.cleanup(() => ({}));
+
+      return null;
+    });
+
+    app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(1);
+
+    const immediate = (reports[0] as AggregateError).errors;
+
+    expect(immediate).toHaveLength(2);
+
+    expect(immediate[0]).toMatchObject({ kind: "cleanup-observation", incomplete: true });
+
+    expect(immediate[1]).toMatchObject({ kind: "cleanup-retirement-cycle", incomplete: true });
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect(joined).toBeInstanceOf(AggregateError);
+
+    expect((joined as AggregateError).errors).toStrictEqual(immediate);
+
+    expect(reports).toHaveLength(1);
+  });
+
+  test("a nested child disposal preserves its parent's earlier cleanup slot", async () => {
+    const reports: unknown[] = [];
+    const outer = new Error("outer");
+    const nested = new Error("nested");
+    const later = new Error("async");
+    let childOwner!: Owner;
+    const Child = defineComponent((owner) => {
+      childOwner = owner;
+
+      createClient(owner).cleanup(() => {
+        throw nested;
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => Promise.reject(later));
+
+      client.cleanup(() => {
+        childOwner.disposeSync();
+
+        throw outer;
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(1);
+
+    expect((reports[0] as AggregateError).errors).toStrictEqual([outer, nested]);
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect((joined as AggregateError).errors).toStrictEqual([outer, nested, later]);
+
+    expect(reports).toHaveLength(2);
+
+    expect((reports[1] as AggregateError).errors).toStrictEqual([later]);
+  });
+
+  test("joins a reparented pending cleanup once during ancestor registration", async () => {
+    for (const move of [false, true]) {
+      const failure = new Error("child cleanup");
+      const observations: { registeringParent: boolean; wasSibling: boolean; moved: boolean }[] =
+        [];
+      let parent!: Owner;
+      let left!: Owner;
+      let right!: Owner;
+      let boundLeft: Promise<void> | undefined;
+      let rightDisposal: Promise<void> | undefined;
+      let parentDisposal: Promise<void> | undefined;
+      let registeringParent = false;
+
+      const App = defineComponent((owner) => {
+        parent = owner;
+        left = new Owner(owner.context, owner, "left");
+        right = new Owner(owner.context, owner, "right");
+
+        left.onCleanup(() => {
+          const disposal = left.dispose();
+
+          boundLeft = disposal;
+
+          Object.defineProperty(disposal, "constructor", {
+            configurable: true,
+
+            get() {
+              Reflect.deleteProperty(disposal, "constructor");
+
+              const wasSibling = right.parent === parent;
+
+              if (move) right.reparent(left);
+
+              observations.push({ registeringParent, wasSibling, moved: right.parent === left });
+
+              return Promise;
+            },
+          });
+
+          rightDisposal = right.dispose();
+
+          if (move) return rightDisposal;
+
+          throw failure;
+        });
+
+        right.onCleanup(() => {
+          parent.suspend();
+          parent.resume();
+          right.suspend();
+
+          registeringParent = true;
+
+          try {
+            parentDisposal = parent.dispose();
+          } finally {
+            registeringParent = false;
+          }
+
+          throw failure;
+        });
+
+        return null;
+      });
+      const app = mount(container(), App, {});
+      let retirementObserved = false;
+
+      try {
+        await app.settled();
+
+        expect(parent.children.length).toBe(2);
+        expect(parent.children[0] === left && parent.children[1] === right).toBe(true);
+        expect([parent.state, left.state, right.state]).toStrictEqual([
+          "mounted",
+          "mounted",
+          "mounted",
+        ]);
+
+        const leftDisposal = left.dispose();
+        const appDisposal = app.dispose();
+        const [leftResult, rightResult, parentResult, appResult] = await Promise.allSettled([
+          leftDisposal,
+          rightDisposal,
+          parentDisposal,
+          appDisposal,
+        ]);
+
+        retirementObserved = true;
+
+        expect(boundLeft === leftDisposal).toBe(true);
+        expect(appDisposal === parentDisposal).toBe(true);
+
+        if (appResult.status !== "rejected" || parentResult.status !== "rejected")
+          throw new Error("Expected the mounted application to join its rejected retirement");
+
+        expect(appResult.reason === parentResult.reason).toBe(true);
+        expect(observations).toStrictEqual([
+          { registeringParent: true, wasSibling: true, moved: move },
+        ]);
+        expect(right.parent === (move ? left : parent)).toBe(true);
+        expect([left.state, right.state, parent.state]).toStrictEqual([
+          "destroyed",
+          "destroyed",
+          "destroyed",
+        ]);
+
+        const failures = [leftResult, rightResult, parentResult].map((result) => {
+          if (result.status !== "rejected") throw new Error("Expected retirement to reject");
+
+          expect(result.reason).toBeInstanceOf(AggregateError);
+
+          return (result.reason as AggregateError).errors as unknown[];
+        });
+
+        expect(failures.every((errors) => errors.every((reason) => reason === failure))).toBe(true);
+        expect(failures.map((errors) => errors.length)).toStrictEqual([1, 1, move ? 1 : 2]);
+      } catch (primary) {
+        if (!retirementObserved) {
+          try {
+            await app.dispose();
+          } catch (cleanup) {
+            throw new AggregateError([primary, cleanup], "Retirement test and its cleanup failed", {
+              cause: primary,
+            });
+          }
+        }
+
+        throw primary;
+      }
+    }
   });
 
   test("sync-first disposal reports failures once and a later dispose joins cleanup", async () => {
