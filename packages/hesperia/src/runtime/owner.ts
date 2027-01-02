@@ -1172,6 +1172,34 @@ export function runCleanup<T>(cleanup: () => T): T {
   }
 }
 
+/** @internal Hold retirement while a running effect has yet to return its cleanup. */
+export function holdEffectCleanup(owner: Owner): (cleanup: (() => void) | undefined) => void {
+  const operation = ownerRetirementByOwner.get(owner);
+
+  if (!operation || owner.state !== "cleaning") {
+    throw new Error("Effect cleanup requires an active Owner retirement");
+  }
+
+  operation.pending++;
+
+  return (cleanup) => {
+    try {
+      if (cleanup) runCleanup(cleanup);
+    } catch (reason) {
+      // This cleanup is invoked after synchronous teardown and reports with late failures.
+      operation.failures.push({
+        asynchronous: true,
+        incomplete: false,
+        state: "rejected",
+        reason,
+      });
+    } finally {
+      operation.pending--;
+      finishOwnerRetirement(operation);
+    }
+  };
+}
+
 /** Route a fault through nearest boundaries, forwarding a boundary's own failure upward. */
 export function reportFault(owner: Owner, error: unknown): void {
   let current: Owner | null = owner;

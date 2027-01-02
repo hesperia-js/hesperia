@@ -776,6 +776,364 @@ describe("browser component lifetimes", () => {
     }
   });
 
+  for (const [title, retireInEffect] of [
+    ["an ordinary rerun keeps its new disposer until retirement", false],
+    ["an effect that disposes its app still hands back its new disposer", true],
+  ] as const) {
+    test(title, async () => {
+      const value = new Signal.State(0);
+      const events: string[] = [];
+      const faults: unknown[] = [];
+      const App = defineComponent((owner) => {
+        createClient(owner).effect(() => {
+          const current = value.get();
+
+          events.push(`run:${current}`);
+
+          if (retireInEffect && current === 1) {
+            app.disposeSync();
+            events.push(`disposed:${owner.state}`);
+          }
+
+          return () => {
+            events.push(`cleanup:${current}`);
+          };
+        });
+
+        return null;
+      });
+      const app = mount(container(), App, {}, { onError: (error) => faults.push(error) });
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(["run:0"]);
+
+        value.set(1);
+        await app.settled();
+
+        const beforeJoin = ["run:0", "cleanup:0", "run:1"];
+
+        if (retireInEffect) beforeJoin.push("disposed:destroyed", "cleanup:1");
+
+        expect(events).toStrictEqual(beforeJoin);
+
+        const retirement = app.dispose();
+
+        expect(app.dispose()).toBe(retirement);
+        await retirement;
+
+        value.set(2);
+        await app.settled();
+        await app.dispose();
+
+        expect(events).toStrictEqual(retireInEffect ? beforeJoin : [...beforeJoin, "cleanup:1"]);
+        expect(faults).toStrictEqual([]);
+      } finally {
+        await app.dispose();
+      }
+    });
+  }
+
+  test("late effect disposal reports once in invocation order", async () => {
+    const trigger = new Signal.State(false);
+    const earlier = new Error("earlier cleanup");
+    const late = new Error("late effect cleanup");
+    const events: string[] = [];
+    const reports: unknown[] = [];
+    let joined!: Promise<void>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => {
+        events.push("earlier");
+        throw earlier;
+      });
+
+      client.effect(() => {
+        if (!trigger.get()) return;
+
+        app.disposeSync();
+        events.push("returned");
+        joined = app.dispose();
+
+        return () => {
+          events.push("late");
+          throw late;
+        };
+      });
+
+      return null;
+    });
+    const app = mount(
+      container(),
+      App,
+      {},
+      {
+        onError(error) {
+          reports.push(error);
+          events.push("report");
+        },
+      },
+    );
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual([]);
+
+      trigger.set(true);
+      await app.settled();
+
+      expect(app.dispose()).toBe(joined);
+
+      const failure = await joined.catch((error: unknown) => error);
+
+      if (!(failure instanceof AggregateError)) throw new Error("Expected retirement to reject");
+
+      expect(failure.errors).toHaveLength(2);
+      expect(failure.errors[0]).toBe(earlier);
+      expect(failure.errors[1]).toBe(late);
+      expect(reports).toHaveLength(2);
+
+      const [syncReport, lateReport] = reports;
+
+      if (!(syncReport instanceof AggregateError) || !(lateReport instanceof AggregateError)) {
+        throw new Error("Expected immediate and late retirement reports");
+      }
+
+      expect(syncReport.errors).toHaveLength(1);
+      expect(syncReport.errors[0]).toBe(earlier);
+      expect(lateReport.errors).toHaveLength(1);
+      expect(lateReport.errors[0]).toBe(late);
+      expect(await app.dispose().catch((error: unknown) => error)).toBe(failure);
+      await app.settled();
+      expect(events).toStrictEqual(["earlier", "report", "returned", "late", "report"]);
+    } finally {
+      await app.dispose().catch(() => undefined);
+    }
+  });
+
+  test("joined disposal waits for ordinary cleanup and keeps a late effect failure", async () => {
+    const trigger = new Signal.State(false);
+    const late = new Error("joined effect cleanup");
+    const disposals: string[] = [];
+    const reports: unknown[] = [];
+    let release!: () => void;
+    let joined!: Promise<void>;
+    let outcome!: Promise<unknown>;
+    let settled = false;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => {
+        disposals.push("pending");
+        return pending;
+      });
+
+      client.effect(() => {
+        if (!trigger.get()) return;
+
+        joined = app.dispose();
+        outcome = joined
+          .catch((error: unknown) => error)
+          .then((result) => {
+            settled = true;
+            return result;
+          });
+
+        return () => {
+          disposals.push("late");
+          throw late;
+        };
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    try {
+      await app.settled();
+      expect(disposals).toStrictEqual([]);
+
+      trigger.set(true);
+      await app.settled();
+
+      expect(disposals).toStrictEqual(["pending", "late"]);
+      expect(app.dispose()).toBe(joined);
+      expect(settled).toBe(false);
+
+      release();
+
+      const failure = await outcome;
+
+      if (!(failure instanceof AggregateError)) {
+        throw new Error("Expected joined disposal to reject");
+      }
+
+      expect(failure.errors).toHaveLength(1);
+      expect(failure.errors[0]).toBe(late);
+      expect(settled).toBe(true);
+      expect(await app.dispose().catch((error: unknown) => error)).toBe(failure);
+      await app.settled();
+      expect(disposals).toStrictEqual(["pending", "late"]);
+      expect(reports).toStrictEqual([]);
+    } finally {
+      release();
+      await app.dispose().catch(() => undefined);
+    }
+  });
+
+  test("a disposing effect that throws without returning a disposer still retires", async () => {
+    const failure = new Error("effect body");
+    const reports: unknown[] = [];
+    let joined!: Promise<void>;
+    const App = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        joined = app.dispose();
+        throw failure;
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    try {
+      await app.settled();
+      expect(app.dispose()).toBe(joined);
+      await joined;
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toBe(failure);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  test("a sparse batch defers a newly invalidated high effect slot through publication", async () => {
+    const values = Array.from({ length: 65 }, () => new Signal.State(0));
+    const events: string[] = [];
+    const faults: unknown[] = [];
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+
+      for (const [slot, value] of values.entries()) {
+        client.effect(() => {
+          const current = value.get();
+
+          events.push(`slot:${slot}:${current}`);
+
+          if (slot === 0 && current === 1) values[64]!.set(1);
+        });
+      }
+
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => faults.push(error) });
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(values.map((_, slot) => `slot:${slot}:0`));
+
+      events.length = 0;
+      root.publicationChecks.add(() => events.push("check"));
+
+      values[41]!.set(1);
+      values[0]!.set(1);
+      await app.settled();
+      await app.dispose();
+      await app.settled();
+
+      expect(events).toStrictEqual(["slot:0:1", "slot:41:1", "check", "slot:64:1", "check"]);
+      expect(faults).toStrictEqual([]);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  test("same-owner disposal from an effect fault skips a pending rerun", async () => {
+    const first = new Signal.State(0);
+    const tail = new Signal.State(0);
+    const failure = new Error("first effect");
+    const events: string[] = [];
+    const faults: unknown[] = [];
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+
+      client.effect(() => {
+        const current = first.get();
+
+        events.push(`first:${current}`);
+
+        if (current === 1) throw failure;
+
+        return () => {
+          events.push(`cleanup:first:${current}`);
+        };
+      });
+
+      client.effect(() => {
+        const current = tail.get();
+
+        events.push(`tail:${current}`);
+
+        return () => {
+          events.push(`cleanup:tail:${current}`);
+        };
+      });
+
+      return null;
+    });
+    const app = mount(
+      container(),
+      App,
+      {},
+      {
+        onError(error) {
+          faults.push(error);
+          events.push("fault");
+          app.disposeSync();
+          events.push(`disposed:${root.state}`);
+        },
+      },
+    );
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(["first:0", "tail:0"]);
+      expect(faults).toStrictEqual([]);
+
+      events.length = 0;
+      root.publicationChecks.add(() => events.push("check"));
+
+      tail.set(1);
+      first.set(1);
+      await app.settled();
+      await app.dispose();
+
+      first.set(2);
+      tail.set(2);
+      await app.settled();
+      await app.dispose();
+
+      expect(events).toStrictEqual([
+        "cleanup:first:0",
+        "first:1",
+        "fault",
+        "cleanup:tail:0",
+        "disposed:destroyed",
+      ]);
+      expect(faults).toHaveLength(1);
+      expect(faults[0]).toBe(failure);
+    } finally {
+      await app.dispose();
+    }
+  });
+
   test("descendant effects finish each branch before parents and preserve own registration order", async () => {
     const events: string[] = [];
     const Leaf = defineComponent<{ name: string }>((owner, props) => {
