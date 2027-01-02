@@ -136,7 +136,7 @@ interface CleanupFailureSlot {
   reason?: unknown;
   cause?: CleanupFailureCause;
   causes?: readonly CleanupFailureCause[];
-  observed?: boolean;
+  observed?: true | OwnerRetirementOperation;
   waitingForObservation?: OwnerRetirementOperation[];
   reportable?: boolean;
   supplemental?: boolean;
@@ -155,6 +155,7 @@ interface OwnerRetirementOperation {
   readonly dependencySlots: Map<OwnerRetirementOperation, CleanupFailureSlot>;
   deferredDescendants?: Set<OwnerRetirementOperation>;
   observationWaiters?: OwnerRetirementOperation[];
+  waitingForScan?: OwnerRetirementOperation;
   readonly resolve: () => void;
   readonly reject: (reason: unknown) => void;
   pending: number;
@@ -202,6 +203,7 @@ const ownerRetirementByOwner = new WeakMap<Owner, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<Owner, Set<Promise<void>>>();
 const actualOwnerInstances = new WeakSet<Owner>();
 const retirementAggregateCauses = new WeakMap<object, readonly CleanupFailureCause[]>();
+let inFlightRetirementAttachments = 0;
 
 function bindOwnerRetirementAliases(owner: Owner, operation: OwnerRetirementOperation): void {
   ownerRetirementByOwner.set(owner, operation);
@@ -343,7 +345,7 @@ function retirementDependsOn(
   visited.add(operation);
 
   for (const dependency of operation.dependencies) {
-    if (observedOnly && !operation.dependencySlots.get(dependency)?.observed) continue;
+    if (observedOnly && operation.dependencySlots.get(dependency)?.observed !== true) continue;
     if (retirementDependsOn(dependency, target, observedOnly, visited)) return true;
   }
 
@@ -353,10 +355,15 @@ function retirementDependsOn(
 function pendingRetirementObservation(
   operation: OwnerRetirementOperation,
   target: OwnerRetirementOperation,
+  observer: OwnerRetirementOperation,
   pending?: CleanupFailureSlot,
-  visited = new Set<OwnerRetirementOperation>(),
+  unblockedVisits = new Set<OwnerRetirementOperation>(),
+  blockedVisits = new Set<OwnerRetirementOperation>(),
 ): CleanupFailureSlot | undefined {
   if (operation === target) return pending;
+
+  const visited = pending ? blockedVisits : unblockedVisits;
+
   if (visited.has(operation)) return undefined;
 
   visited.add(operation);
@@ -366,11 +373,22 @@ function pendingRetirementObservation(
 
     if (slot?.observed === undefined) continue;
 
+    if (!pending && slot.observed !== true) {
+      // Scan waits have no settlement edge. Check their own chain before adding another wait.
+      let scan: OwnerRetirementOperation | undefined = slot.observed;
+
+      while (scan && scan !== observer) scan = scan.waitingForScan;
+
+      if (scan) continue;
+    }
+
     const blocked = pendingRetirementObservation(
       dependency,
       target,
-      pending ?? (slot.observed ? undefined : slot),
-      visited,
+      observer,
+      pending ?? (slot.observed === true ? undefined : slot),
+      unblockedVisits,
+      blockedVisits,
     );
 
     if (blocked) return blocked;
@@ -417,6 +435,7 @@ function resumeRetirementObservers(operation: OwnerRetirementOperation): void {
   delete operation.observationWaiters;
 
   for (const observer of waiting) {
+    delete observer.waitingForScan;
     observeDeferredDescendants(observer);
     observer.pending--;
     finishOwnerRetirement(observer);
@@ -453,7 +472,8 @@ function dependOnOwnerRetirement(
   operation.dependencies.add(dependency);
   operation.dependencySlots.set(dependency, slot);
   operation.pending++;
-  slot.observed = false;
+  slot.observed = operation;
+  inFlightRetirementAttachments++;
 
   try {
     nativeReflectApply(nativePromiseThen, dependency.promise, [
@@ -477,6 +497,8 @@ function dependOnOwnerRetirement(
     delete slot.observed;
     operation.pending--;
     storeSynchronousIncompleteFailure(operation, slot, new CleanupObservationFault(reason));
+  } finally {
+    inFlightRetirementAttachments--;
   }
 
   const waiting = slot.waitingForObservation;
@@ -588,8 +610,13 @@ function observeDeferredDescendants(operation: OwnerRetirementOperation): void {
 
   if (!pending) return;
 
+  const reenteredDuringAttachment = inFlightRetirementAttachments !== 0;
+
   // Observe covering operations before their descendants. A failed observation does not cover them.
   while (pending.size) {
+    let attaching: CleanupFailureSlot | undefined;
+    let next: OwnerRetirementOperation | undefined;
+
     for (const dependency of pending) {
       if (
         retirementDependsOn(operation, dependency, true) ||
@@ -599,7 +626,9 @@ function observeDeferredDescendants(operation: OwnerRetirementOperation): void {
         continue;
       }
 
-      let attaching = pendingRetirementObservation(operation, dependency);
+      let blocked = reenteredDuringAttachment
+        ? pendingRetirementObservation(operation, dependency, operation)
+        : undefined;
       let covered = false;
 
       for (const other of pending) {
@@ -610,21 +639,37 @@ function observeDeferredDescendants(operation: OwnerRetirementOperation): void {
           break;
         }
 
-        attaching ??= pendingRetirementObservation(other, dependency);
+        if (reenteredDuringAttachment) {
+          blocked ??= pendingRetirementObservation(other, dependency, operation);
+        }
       }
 
       if (covered) continue;
 
-      // The constructor getter that re-entered disposal has not finished.
-      // Resume after its attachment succeeds or fails, before trusting this edge.
-      if (attaching) {
-        operation.pending++;
-        (attaching.waitingForObservation ??= []).push(operation);
-        return;
+      // A later sibling may expose an unfinished scan that will cover this dependency.
+      if (reenteredDuringAttachment) {
+        attaching ??= blocked;
+
+        if (!blocked) next ??= dependency;
+
+        continue;
       }
 
       pending.delete(dependency);
       dependOnOwnerRetirement(operation, dependency, undefined, true);
+    }
+
+    if (attaching?.observed && attaching.observed !== true) {
+      operation.pending++;
+      operation.waitingForScan = attaching.observed;
+      (attaching.waitingForObservation ??= []).push(operation);
+
+      return;
+    }
+
+    if (next) {
+      pending.delete(next);
+      dependOnOwnerRetirement(operation, next, undefined, true);
     }
   }
 

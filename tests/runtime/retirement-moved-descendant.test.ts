@@ -1130,14 +1130,95 @@ for (const [name, reenter, failFirst, failRetry] of syncObservationCases) {
   });
 }
 
-const deferredSiblingCases = [
-  ["deferred siblings", false, false, false],
-  ["a failed deferred attachment", false, true, false],
-  ["registered and deferred siblings", true, false, false],
-  ["a second reentrant ancestor", false, false, true],
-] as const;
+interface DeferredSiblingCase {
+  name: string;
+  mixed?: boolean;
+  failFirst?: boolean;
+  nested?: boolean;
+  reverse?: boolean;
+  settleSecondFirst?: boolean;
+  rejectBoth?: boolean;
+  outsideBranch?: boolean;
+}
 
-for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
+const deferredSiblingCases: readonly DeferredSiblingCase[] = [
+  { name: "deferred siblings" },
+  { name: "a failed deferred attachment", failFirst: true },
+  { name: "registered and deferred siblings", mixed: true },
+  { name: "a second reentrant ancestor", nested: true },
+  { name: "deferred before registered siblings", mixed: true, reverse: true },
+  {
+    name: "rejected registered before deferred siblings",
+    mixed: true,
+    rejectBoth: true,
+  },
+  {
+    name: "rejected deferred before registered siblings",
+    mixed: true,
+    reverse: true,
+    settleSecondFirst: true,
+    rejectBoth: true,
+  },
+  {
+    name: "registered before deferred siblings with nested reentry",
+    mixed: true,
+    nested: true,
+    settleSecondFirst: true,
+  },
+  {
+    name: "deferred before registered siblings with nested reentry",
+    mixed: true,
+    reverse: true,
+    nested: true,
+    outsideBranch: true,
+  },
+  {
+    name: "registered before deferred siblings after an attachment fault",
+    mixed: true,
+    failFirst: true,
+    settleSecondFirst: true,
+  },
+  {
+    name: "deferred before registered siblings after an attachment fault",
+    mixed: true,
+    reverse: true,
+    failFirst: true,
+  },
+  {
+    name: "deferred before registered siblings after a nested attachment fault",
+    mixed: true,
+    reverse: true,
+    nested: true,
+    failFirst: true,
+    settleSecondFirst: true,
+  },
+  {
+    name: "registered before deferred siblings with a fault and two cleanup failures",
+    mixed: true,
+    failFirst: true,
+    rejectBoth: true,
+  },
+  {
+    name: "deferred before registered siblings with a fault and two cleanup failures",
+    mixed: true,
+    reverse: true,
+    nested: true,
+    failFirst: true,
+    settleSecondFirst: true,
+    rejectBoth: true,
+  },
+];
+
+for (const {
+  name,
+  mixed,
+  failFirst,
+  nested,
+  reverse,
+  settleSecondFirst,
+  rejectBoth,
+  outsideBranch,
+} of deferredSiblingCases) {
   test("reentrant Owner scanning completes " + name, async () => {
     const window = new Window();
     const firstGate = Promise.withResolvers<void>();
@@ -1145,6 +1226,12 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
     const innerGate = Promise.withResolvers<void>();
     const observationFailure = new Error("first deferred observation failed");
     const duplicateObservation = new Error("redundant attachment during Owner scan");
+    const cleanupFailure = failFirst
+      ? observationFailure
+      : new Error("independent sibling cleanup failure");
+    const outsideGate = outsideBranch ? Promise.withResolvers<void>() : undefined;
+    let outside: Owner | undefined;
+    let outsideDisposal: Promise<void> | undefined;
     let ancestor!: Owner;
     let middle!: Owner;
     let inner!: Owner;
@@ -1169,6 +1256,11 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
       inner = new Owner(parent.context, middle, "inner");
       innerSlot = new Owner(parent.context, inner, "inner slot");
 
+      if (outsideGate) {
+        outside = new Owner(parent.context, parent, "outside the retiring branch");
+        outside.onCleanup(() => outsideGate.promise);
+      }
+
       const firstBranch = new Owner(parent.context, ancestor, "first branch");
       const secondBranch = new Owner(parent.context, ancestor, "second branch");
 
@@ -1189,8 +1281,13 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
       });
       inner.onCleanup(() => innerGate.promise);
       inner.onCleanup(() => {
-        firstDisposal = first.dispose();
-        secondDisposal = second.dispose();
+        if (reverse) {
+          secondDisposal = second.dispose();
+          firstDisposal = first.dispose();
+        } else {
+          firstDisposal = first.dispose();
+          secondDisposal = second.dispose();
+        }
       });
 
       return null;
@@ -1200,6 +1297,8 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
 
     try {
       await app.settled();
+
+      outsideDisposal = outside?.dispose();
 
       const innerResult = inner.dispose();
 
@@ -1286,36 +1385,66 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
       if (outerResult) retirementResults.push(outerResult);
 
       const descendants = Promise.allSettled([innerResult, firstResult, secondResult]);
-      const retirements = Promise.allSettled(retirementResults);
+      const branchRetirements = Promise.allSettled([middleResult, ancestorResult]);
+      const outerRetirement = Promise.allSettled(outerResult ? [outerResult] : []);
 
       expect(firstReads).toBe(failFirst ? 2 : 1);
       expect(secondReads).toBe(1);
       expect(middleReads).toBe(nested ? 1 : 0);
 
       innerGate.resolve();
-      firstGate.resolve();
 
-      await Promise.all([innerResult, firstResult]);
+      const [earlyGate, lateGate] = settleSecondFirst
+        ? [secondGate, firstGate]
+        : [firstGate, secondGate];
+      const earlyResult = settleSecondFirst ? secondResult : firstResult;
 
-      for (const result of retirementResults)
+      if (rejectBoth) earlyGate.reject(cleanupFailure);
+      else earlyGate.resolve();
+
+      await Promise.allSettled([innerResult, earlyResult]);
+
+      for (const result of retirementResults) {
+        if (result === middleResult && failFirst && settleSecondFirst) continue;
+
         expect(await Promise.race([result, Promise.resolve("pending")])).toBe("pending");
+      }
 
-      secondGate.resolve();
+      if (rejectBoth) lateGate.reject(cleanupFailure);
+      else lateGate.resolve();
 
-      expect((await descendants).map((result) => result.status)).toStrictEqual([
-        "fulfilled",
-        "fulfilled",
-        "fulfilled",
-      ]);
+      const [innerOutcome, firstOutcome, secondOutcome] = await descendants;
 
-      const [middleOutcome, ancestorOutcome, ...outerOutcomes] = await retirements;
+      expect(innerOutcome.status).toBe("fulfilled");
 
-      if (!middleOutcome || !ancestorOutcome) throw new Error("Expected both joined outcomes");
+      for (const result of [firstOutcome, secondOutcome]) {
+        if (rejectBoth) expectCleanupRejection(result, [cleanupFailure]);
+        else expect(result.status).toBe("fulfilled");
+      }
+
+      const [middleOutcome, ancestorOutcome] = await branchRetirements;
+
+      if (outsideGate) {
+        if (!outsideDisposal || !outerResult) throw new Error("Expected the separate retirement");
+
+        expect(await Promise.race([outsideDisposal, Promise.resolve("pending")])).toBe("pending");
+        expect(await Promise.race([outerResult, Promise.resolve("pending")])).toBe("pending");
+        outsideGate.resolve();
+      }
+
+      const outerOutcomes = await outerRetirement;
 
       if (failFirst) {
-        const fault = cleanupObservationCause(middleOutcome, observationFailure);
+        const middleFailures = rejectBoth ? [cleanupFailure] : [];
+        const fault = cleanupObservationCause(middleOutcome, observationFailure, middleFailures);
+        const joinedFailures = rejectBoth ? [fault, cleanupFailure, cleanupFailure] : [fault];
 
-        expectCleanupRejection(ancestorOutcome, [fault]);
+        expectCleanupRejection(ancestorOutcome, joinedFailures);
+
+        for (const result of outerOutcomes) expectCleanupRejection(result, joinedFailures);
+      } else if (rejectBoth) {
+        for (const result of [middleOutcome, ancestorOutcome, ...outerOutcomes])
+          expectCleanupRejection(result, [cleanupFailure, cleanupFailure]);
       } else {
         expect(middleOutcome.status).toBe("fulfilled");
         expect(ancestorOutcome.status).toBe("fulfilled");
@@ -1327,6 +1456,7 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
       innerGate.resolve();
       firstGate.resolve();
       secondGate.resolve();
+      outsideGate?.resolve();
       await Promise.allSettled([
         app.dispose(),
         innerDisposal,
@@ -1335,6 +1465,7 @@ for (const [name, mixed, failFirst, nested] of deferredSiblingCases) {
         middleDisposal,
         reentered,
         outerDisposal,
+        outsideDisposal,
       ]);
       window.close();
     }
