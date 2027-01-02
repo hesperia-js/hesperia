@@ -2267,9 +2267,27 @@ for (const engine of [chromium, firefox, webkit]) {
       const trackerFirst = order.endsWith("tracker-first");
 
       test(`${engine.name()} ${mode}: Back departure fallback (${label})`, async () => {
+        const phaseLabel =
+          process.platform === "win32" && engine === firefox && mode === "native"
+            ? `[departure phase firefox native ${label}]`
+            : undefined;
+
+        let phase = "launch";
+
+        const markPhase = (next: string, previous?: string) => {
+          phase = next;
+
+          if (phaseLabel)
+            console.info(`${phaseLabel} ${next}${previous ? ` after ${previous}` : ""}`);
+        };
+
+        markPhase("launch");
+
         const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
         try {
+          markPhase("page-init");
+
           const page = await browser.newPage();
 
           await page.addInitScript(
@@ -2512,7 +2530,11 @@ for (const engine of [chromium, firefox, webkit]) {
             },
           );
 
+          markPhase("initial-load");
+
           await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          markPhase("fixture-ready-wait");
 
           await page.waitForFunction(
             () =>
@@ -2550,6 +2572,8 @@ for (const engine of [chromium, firefox, webkit]) {
             : undefined;
 
           if (source === "wrong-url") {
+            markPhase("reload");
+
             await page.reload();
 
             await page.waitForFunction(
@@ -2571,6 +2595,8 @@ for (const engine of [chromium, firefox, webkit]) {
 
             expect(adopted).toMatchObject({ trackerId, id, position });
           }
+
+          markPhase("prepare-back");
 
           await page.locator("#route-focus").click();
 
@@ -2595,9 +2621,13 @@ for (const engine of [chromium, firefox, webkit]) {
             { source, order },
           );
 
+          markPhase("native-popstate-wait");
+
           await page.waitForFunction(() =>
             (window as unknown as { departed(): boolean }).departed(),
           );
+
+          markPhase("native-popstate-observed");
 
           const result = await page.evaluate(() => {
             const { observeDeparture, routingFixture } = window as unknown as {
@@ -2647,6 +2677,8 @@ for (const engine of [chromium, firefox, webkit]) {
             : [...write, `before:${destination}`, `after:${destination}`];
           const tracked = [`before:${from}`, `after:${from}`, ...write];
           const movedFirst = result.trace[0] === write[0];
+
+          markPhase("departure-assertions");
 
           // At Window, an older ordinary listener can run on either side of
           // capture. Require both markers on the very same trusted delivery.
@@ -2733,6 +2765,8 @@ for (const engine of [chromium, firefox, webkit]) {
             expect(result.unchanged).toBe(true);
           }
 
+          if (revisit) markPhase("trusted-revisit-wait");
+
           const later = revisit
             ? await page.evaluate(() => {
                 const fixture = window as unknown as {
@@ -2751,6 +2785,8 @@ for (const engine of [chromium, firefox, webkit]) {
               projected: later.projected,
               originalRaw: later.originalRaw,
             });
+
+            markPhase("trusted-revisit-assertions");
 
             const expected = operation === "wrong-replace-push" ? "replacement" : "new";
 
@@ -2804,8 +2840,16 @@ for (const engine of [chromium, firefox, webkit]) {
 
             expect(result.unchanged).toBe(false);
           }
+        } catch (error) {
+          markPhase("body-rejected", phase);
+
+          throw error;
         } finally {
+          markPhase(phase === "body-rejected" ? "close-after-rejection" : "close-after-checks");
+
           await browser.close();
+
+          markPhase("closed");
         }
       }, 20_000);
     }
