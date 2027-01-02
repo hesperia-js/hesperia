@@ -321,7 +321,7 @@ export async function verifyInstalledQueryResult(
         });
 
         try {
-          assert.equal(local.status(), 200);
+          assert.equal(local.status(), 200, "Mounted Query cold GET /local-only");
           const html = await local.text();
 
           assert.ok(!html.includes("server-only-raw") && !html.includes("server-only-result"));
@@ -340,7 +340,7 @@ export async function verifyInstalledQueryResult(
       });
 
       assert.ok(response, `${item.mode}: missing document response`);
-      assert.equal(response.status(), 200);
+      assert.equal(response.status(), 200, item.mode + ": mounted Query document");
       await page.waitForFunction(() => document.readyState !== "loading", null, {
         timeout: 15_000,
       });
