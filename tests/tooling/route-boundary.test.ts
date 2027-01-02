@@ -15,7 +15,7 @@ import {
 } from "../../packages/hosting/src/native-closure-output.ts";
 import type { NativeFinalServerClosureV2 } from "../../packages/hosting/src/native-closure-record-data.ts";
 import { readCanonicalClosureEvidence } from "../../packages/hosting/src/native-closure-projection.ts";
-import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
+import { prepareBuild, ProjectError, writeBuild } from "../../packages/tooling/src/project.ts";
 import { sourceKey } from "../../packages/tooling/src/utils.ts";
 import { captureRejection } from "./capture-rejection.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
@@ -726,18 +726,16 @@ export default route({
 
     const rejection = await captureRejection(prepareBuild(root));
 
-    expect(rejection).toMatchObject({
-      diagnostics: expect.arrayContaining([
-        expect.objectContaining({
-          code: "HES-ROUTE-SERVER",
-          filename: join(root, "src/routes/+route.ts"),
-        }),
-      ]),
-    });
+    if (!(rejection instanceof ProjectError) || !Array.isArray(rejection.diagnostics))
+      throw rejection;
 
-    const codes = (
-      rejection as { readonly diagnostics: readonly { readonly code: string }[] }
-    ).diagnostics.map(({ code }) => code);
+    const diagnostics = rejection.diagnostics.map(({ code, filename }) => ({ code, filename }));
+    const codes = diagnostics.map(({ code }) => code);
+
+    expect(diagnostics).toContainEqual({
+      code: "HES-ROUTE-SERVER",
+      filename: join(root, "src/routes/+route.ts"),
+    });
 
     expect(codes).not.toContain("HES-ROUTE-PLAN");
     expect(codes).not.toContain("HES-STATIC-REQUEST");
