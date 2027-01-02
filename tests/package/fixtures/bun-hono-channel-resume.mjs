@@ -520,6 +520,7 @@ for (const input of inputs.files) {
     const expected = role === "server" ? input.original : input.browser;
     let matches = 0;
     let rowIndex = 0;
+    /** @type {Array<{ index: number, row: ChannelSourceIdentity }> | undefined} */
     const duplicateWitness = process.platform === "win32" && role === "server" ? [] : undefined;
 
     assert.equal(targets[role].buildIdentity, buildIdentity);
