@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { fileNameToDocumentURI } from "typescript/unstable/async";
 import {
   analyzeBrowserCapabilities,
+  matchesMappedDevelopmentDefinitionsEdge,
   readAuthoredStartupUseSite,
+  readFinalManagedImportExpressionSites,
   readFinalManagedNativeProducerUseSite,
 } from "../../packages/compiler/src/capability-analysis.ts";
 import {
@@ -875,6 +877,99 @@ test("managed loader selection requires a unique original Runtime bootstrap edge
       incomingEdges: [...incomingEdges, ...incomingEdges],
     }),
   ).toBe(false);
+});
+
+test("the managed definitions import selects the captured browser leaf from the full Runtime", () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, ".hesperia/generated/startup.js");
+  const sources = new Map([
+    [filename, 'import * as Runtime from "hesperia/runtime"; export { Runtime };'],
+  ]);
+  const request = "#hesperia-development-definitions";
+  const browser = new ModuleResolver(root, sources, "development");
+  const native = new ModuleResolver(root, sources, "development", {}, new Map(), [
+    "node",
+    "import",
+    "development",
+    "default",
+  ]);
+  const browserEntry = browser.resolve(filename, "hesperia/runtime");
+  const nativeEntry = native.resolve(filename, "hesperia/runtime");
+
+  if (browserEntry.kind !== "resolved" || nativeEntry.kind !== "resolved")
+    throw new Error("Missing the full development Runtime entry");
+
+  expect(nativeEntry.filename).toBe(browserEntry.filename);
+  expect(nativeEntry.digest).toBe(browserEntry.digest);
+
+  const app = browser.resolve(browserEntry.filename, "./application.js");
+  const nativeApp = native.resolve(nativeEntry.filename, "./application.js");
+
+  if (app.kind !== "resolved") throw new Error("Missing the browser Runtime application");
+  if (nativeApp.kind !== "resolved") throw new Error("Missing the native Runtime application");
+
+  expect(nativeApp.filename).toBe(app.filename);
+  expect(nativeApp.digest).toBe(app.digest);
+
+  const browserLoader = browser.resolve(app.filename, request);
+  const nativeLoader = native.resolve(nativeApp.filename, request);
+
+  if (browserLoader.kind !== "resolved")
+    throw new Error("Browser definitions did not resolve from the captured application", {
+      cause: browserLoader,
+    });
+
+  if (nativeLoader.kind !== "resolved")
+    throw new Error("Native definitions did not resolve from the captured application", {
+      cause: nativeLoader,
+    });
+
+  const edge = browser.capturedRequestEdge(app.filename, request);
+  const nativeEdge = native.capturedRequestEdge(nativeApp.filename, request);
+  const manifest = browser.capturedManifests.find(
+    (row) => row.filename === browserEntry.provenance.packageManifest,
+  );
+
+  if (edge?.outcome !== "resolved") throw new Error("Missing the browser definitions edge");
+  if (nativeEdge?.outcome !== "resolved") throw new Error("Missing the native definitions edge");
+  if (!manifest) throw new Error("Missing the captured browser Runtime package manifest");
+
+  expect(nativeEdge.from).toBe(nativeApp.filename);
+  expect(nativeEdge.resolvedFilename).toBe(nativeLoader.filename);
+  expect(nativeEdge.resolvedDigest).toBe(nativeLoader.digest);
+
+  const selection = {
+    packageManifest: manifest.filename,
+    packageManifestDigest: manifest.digest,
+    effectiveConditions: browser.activeConditions,
+  };
+  const mapped = {
+    filename: browserLoader.filename,
+    digest: browserLoader.digest,
+    incomingEdges: [edge],
+  };
+  const selectsLeaf = (candidate: typeof mapped) =>
+    matchesMappedDevelopmentDefinitionsEdge(app.filename, selection, candidate);
+
+  expect(selectsLeaf(mapped)).toBe(true);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [] })).toBe(false);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [edge, edge] })).toBe(false);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [{ ...edge, from: filename }] })).toBe(false);
+  expect(
+    selectsLeaf({
+      filename: nativeLoader.filename,
+      digest: nativeLoader.digest,
+      incomingEdges: [nativeEdge],
+    }),
+  ).toBe(false);
+
+  expect(readFinalManagedImportExpressionSites(app.filename, app.source)).toStrictEqual([]);
+  expect(
+    readFinalManagedImportExpressionSites(nativeLoader.filename, nativeLoader.source),
+  ).toStrictEqual([]);
+  expect(
+    readFinalManagedImportExpressionSites(browserLoader.filename, browserLoader.source),
+  ).toHaveLength(1);
 });
 
 test("managed final-byte selection retains its exact result and entry coordinates", () => {

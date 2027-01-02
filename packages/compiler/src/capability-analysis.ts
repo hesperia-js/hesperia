@@ -6496,7 +6496,7 @@ function verifyCapturedManagedImport(
         physicalShape.bootstrapSpan,
       );
 
-    const managedSite = findManagedSourceSite(snapshot, bootstrapEdge, runtimeEdge);
+    const managedSite = findManagedSourceSite(snapshot, bootstrapEdge, runtimeEdge, manifest);
 
     if (!managedSite)
       return managedImportUnproved(
@@ -10518,10 +10518,92 @@ interface ManagedBootstrapOwner {
   readonly program: AstRecord;
 }
 
+const developmentDefinitionsRequest = "#hesperia-development-definitions";
+const developmentDefinitionsImport = "importDevelopmentDefinitions";
+
+/** @internal Check the exact issuer and browser package selection retained by the source map. */
+export function matchesMappedDevelopmentDefinitionsEdge(
+  issuer: string,
+  packageSelection: Pick<
+    RuntimePackageSelection,
+    "packageManifest" | "packageManifestDigest" | "effectiveConditions"
+  >,
+  mapped: RuntimeSourceIdentity,
+): boolean {
+  const edges = mapped.incomingEdges.filter(
+    (edge) => key(edge.from) === key(issuer) && edge.specifier === developmentDefinitionsRequest,
+  );
+  const edge = edges[0];
+
+  if (edges.length !== 1 || edge?.outcome !== "resolved") return false;
+
+  const scope = edge.packageImportScope;
+  const provenance = edge.provenance;
+  const extension = issuer.endsWith(".js") ? "js" : "ts";
+  const expectedLeaf = resolvePath(dirname(issuer), "development-definitions.browser." + extension);
+  const conditionPath = [developmentDefinitionsRequest, "development", "browser"];
+
+  return (
+    key(mapped.filename) === key(expectedLeaf) &&
+    edge.resolvedFilename === mapped.filename &&
+    edge.resolvedDigest === mapped.digest &&
+    provenance.packageName === "hesperia" &&
+    provenance.packageSubpath === undefined &&
+    provenance.packageImport === developmentDefinitionsRequest &&
+    provenance.packageManifest === packageSelection.packageManifest &&
+    sameStrings(provenance.conditions, packageSelection.effectiveConditions) &&
+    sameStrings(provenance.conditionPath, conditionPath) &&
+    sameStrings(edge.conditionPath, conditionPath) &&
+    scope?.kind === "walked" &&
+    scope.issuer.canonical === edge.from &&
+    scope.terminal.kind === "manifest" &&
+    scope.terminal.path.canonical === packageSelection.packageManifest &&
+    scope.terminal.digest === packageSelection.packageManifestDigest &&
+    scope.selection.kind === "target" &&
+    scope.selection.key === developmentDefinitionsRequest &&
+    sameStrings(scope.selection.conditionPath, conditionPath) &&
+    scope.selection.targetPath?.canonical === mapped.filename
+  );
+}
+
+function verifyManagedDefinitionsImport(
+  source: CapturedModuleSource,
+  site: ManagedSourceSite,
+): boolean {
+  const { program, diagnostics } = parseManagedProgram(source.filename, source.source);
+  const body = astArray(program.body) ?? [];
+  const emitted = source.filename.endsWith(".js");
+  const statement = astRecord(body[emitted ? 1 : 0]);
+  const fn = astRecord(statement?.declaration);
+  const parameters = astArray(fn?.params);
+  const statements = directStatements(fn?.body);
+  const returnedImport = astRecord(statements?.[0]?.argument);
+
+  return (
+    diagnostics.length === 0 &&
+    body.length === (emitted ? 2 : 1) &&
+    statement?.type === "ExportNamedDeclaration" &&
+    fn?.type === "FunctionDeclaration" &&
+    fn.async !== true &&
+    fn.generator !== true &&
+    astIdentifierName(fn.id) === developmentDefinitionsImport &&
+    parameters?.length === 1 &&
+    astIdentifierName(parameters[0]) === "definitionsURL" &&
+    statements?.length === 1 &&
+    statements[0]?.type === "ReturnStatement" &&
+    returnedImport?.type === "ImportExpression" &&
+    returnedImport.options == null &&
+    astSpan(returnedImport).start === site.span.start &&
+    astSpan(returnedImport).end === site.span.end &&
+    verifiedLoaderArgument(source, program, astRecord(returnedImport.source))
+  );
+}
+
 function findManagedSourceSite(
   snapshot: BrowserCompilationResolutionSnapshot,
   bootstrapEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
   runtimeEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
+  manifest: CapturedPackageManifest,
 ): ManagedSourceSite | undefined {
   const sourceByPath = new Map(snapshot.sources.map((source) => [key(source.filename), source]));
   const dependencies = new Map<string, string[]>();
@@ -10605,8 +10687,29 @@ function findManagedSourceSite(
 
   const site = sites[0]!;
   const owner = bootstrapOwners[0]!;
+  const loader = sourceByPath.get(key(site.filename));
+  const incomingEdges = snapshot.edges.filter(
+    (edge) =>
+      key(edge.from) === key(owner.source.filename) &&
+      edge.specifier === developmentDefinitionsRequest,
+  );
 
-  return verifyManagedOperationFlow(snapshot, sourceByPath, owner, bootstrapEdge, site)
+  if (
+    !loader ||
+    !matchesMappedDevelopmentDefinitionsEdge(
+      owner.source.filename,
+      {
+        packageManifest: manifest.filename,
+        packageManifestDigest: manifest.digest,
+        effectiveConditions: snapshot.conditions,
+      },
+      { filename: loader.filename, digest: loader.digest, incomingEdges },
+    ) ||
+    !verifyManagedDefinitionsImport(loader, site)
+  )
+    return undefined;
+
+  return verifyManagedOperationFlow(snapshot, sourceByPath, owner, bootstrapEdge)
     ? Object.freeze(site)
     : undefined;
 }
@@ -12425,12 +12528,12 @@ function verifyManagedOperationFlow(
   sourceByPath: ReadonlyMap<string, CapturedModuleSource>,
   owner: ManagedBootstrapOwner,
   bootstrapEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
-  site: ManagedSourceSite,
 ): boolean {
   const packageRoot = dirname(bootstrapEdge.resolvedFilename);
 
   if (
-    key(owner.source.filename) !== key(site.filename) ||
+    key(owner.source.filename) !== key(bootstrapEdge.resolvedFilename) ||
+    owner.source.digest !== bootstrapEdge.resolvedDigest ||
     !filenameInsidePackage(owner.source.filename, packageRoot)
   )
     return false;
@@ -12826,7 +12929,34 @@ function verifyManagedOperationFlow(
   )
     return false;
 
-  const module = parseManagedProgram(owner.source.filename, owner.source.source).program;
+  const module = owner.program;
+  const definitionsImports = (astArray(module.body) ?? [])
+    .map(astRecord)
+    .filter(
+      (statement) =>
+        statement?.type === "ImportDeclaration" &&
+        astStringLiteral(statement.source) === developmentDefinitionsRequest,
+    );
+  const definitionsImport = definitionsImports[0];
+  const definitionsBindings = astArray(definitionsImport?.specifiers);
+  const definitionsBinding = astRecord(definitionsBindings?.[0]);
+
+  if (
+    definitionsImports.length !== 1 ||
+    !definitionsImport ||
+    definitionsImport.importKind === "type" ||
+    hasUnsupportedImportAttributes(definitionsImport) ||
+    definitionsBindings?.length !== 1 ||
+    definitionsBinding?.type !== "ImportSpecifier" ||
+    definitionsBinding.importKind === "type" ||
+    astIdentifierName(definitionsBinding.imported) !== developmentDefinitionsImport ||
+    astIdentifierName(definitionsBinding.local) !== developmentDefinitionsImport ||
+    functionHasParameterName(owner.fn, developmentDefinitionsImport) ||
+    hasNestedBindingName(owner.fn, developmentDefinitionsImport) ||
+    callExpressionsNamed(owner.fn, developmentDefinitionsImport).length !== 1
+  )
+    return false;
+
   const lifecycleIssuerNames = [
     "createDevelopmentRetentionRoot",
     "createDevelopmentRootStartupLifecycle",
@@ -12990,8 +13120,8 @@ function verifyManagedOperationFlow(
   const importTry = astRecord(loaderBody[9]);
   const importTryBody = directStatements(importTry?.block);
   const importAssign = astRecord(importTryBody?.[0]?.expression);
-  const nativeImport = astRecord(importAssign?.right);
-  const nativeImportSource = astRecord(nativeImport?.source);
+  const nativeImportCall = astRecord(importAssign?.right);
+  const nativeImportArguments = astArray(nativeImportCall?.arguments);
   const importCatch = astRecord(importTry?.handler);
   const importCatchStatements = directStatements(importCatch?.body);
   const reportTry = astRecord(importCatchStatements?.[0]);
@@ -13072,11 +13202,11 @@ function verifyManagedOperationFlow(
     importAssign?.type !== "AssignmentExpression" ||
     importAssign.operator !== "=" ||
     expressionShape(importAssign.left) !== "original" ||
-    nativeImport?.type !== "ImportExpression" ||
-    (nativeImport.options !== undefined && nativeImport.options !== null) ||
-    !verifiedLoaderArgument(owner.source, owner.program, nativeImportSource) ||
-    astSpan(nativeImport).start !== site.span.start ||
-    astSpan(nativeImport).end !== site.span.end ||
+    nativeImportCall?.type !== "CallExpression" ||
+    nativeImportCall.optional === true ||
+    astIdentifierName(nativeImportCall.callee) !== developmentDefinitionsImport ||
+    nativeImportArguments?.length !== 1 ||
+    astIdentifierName(nativeImportArguments[0]) !== "definitionsURL" ||
     !importCause ||
     importCatchStatements?.length !== 2 ||
     reportTry?.type !== "TryStatement" ||

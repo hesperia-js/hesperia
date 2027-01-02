@@ -1761,11 +1761,11 @@ function hasInstrumentedBootstrapDefault(
   );
 }
 
-function productionDevelopmentBootstrapEdit(
+function productionDevelopmentBootstrapEdits(
   code: string,
   filename: string,
   coverage?: InstrumentedProfileDefault,
-): SourceEdit {
+): readonly SourceEdit[] {
   const parsed = parseSync(filename, code, { lang: "js", sourceType: "module", range: true });
 
   if (parsed.errors.length > 0) fail(`${filename} is not valid emitted ESM`);
@@ -1778,11 +1778,24 @@ function productionDevelopmentBootstrapEdit(
   const core = functionDeclaration(parsed.program, "bootstrapApplicationCore");
   const parameters = bootstrap?.params;
   const optionsDefault = bootstrapOptionsDefault(bootstrap);
-  const imports: JsonRecord[] = [];
+  const loader = "importDevelopmentDefinitions";
+  const loaderImports = parsed.program.body.filter(
+    (node) =>
+      node.type === "ImportDeclaration" &&
+      node.source.value === "#hesperia-development-definitions",
+  );
+  const loaderImport = loaderImports[0];
+  const loaderBinding =
+    loaderImport?.type === "ImportDeclaration" ? loaderImport.specifiers[0] : undefined;
+  const loaderCalls: JsonRecord[] = [];
+  let dynamicImports = 0;
   let bootstrapDeclarations = 0;
 
   walkAst(parsed.program, (node) => {
-    if (node.type === "ImportExpression") imports.push(node);
+    if (node.type === "ImportExpression") dynamicImports += 1;
+
+    if (node.type === "CallExpression" && astIdentifier(node.callee) === loader)
+      loaderCalls.push(node);
 
     if (
       node.type === "FunctionDeclaration" &&
@@ -1809,19 +1822,67 @@ function productionDevelopmentBootstrapEdit(
       : isEmptyObjectLiteral(optionsDefault)) ||
     countCalls(bootstrap, "bootstrapApplicationCore") !== 1 ||
     countCalls(ordinary, "bootstrapApplicationCore") !== 1 ||
-    imports.length !== 1 ||
-    !nodeContains(bootstrap.body, imports[0])
+    dynamicImports !== 0 ||
+    loaderImports.length !== 1 ||
+    loaderImport?.type !== "ImportDeclaration" ||
+    sourceRange(loaderImport, filename).end > sourceRange(bootstrap.body, filename).start ||
+    loaderImport.specifiers.length !== 1 ||
+    loaderBinding?.type !== "ImportSpecifier" ||
+    astIdentifier(loaderBinding.imported) !== loader ||
+    astIdentifier(loaderBinding.local) !== loader ||
+    loaderCalls.length !== 1 ||
+    !nodeContains(bootstrap.body, loaderCalls[0])
   ) {
-    fail(`${filename} lost the selected development bootstrap and its single managed import`);
+    fail(`${filename} lost the selected development bootstrap or browser definitions import`);
   }
 
-  const source = imports[0]?.source;
-  const arguments_ = isRecord(source) && Array.isArray(source.arguments) ? source.arguments : [];
+  const arguments_ = loaderCalls[0]?.arguments;
+
+  if (
+    !Array.isArray(arguments_) ||
+    arguments_.length !== 1 ||
+    astIdentifier(arguments_[0]) !== "definitionsURL"
+  ) {
+    fail(`${filename} lost the selected managed definitions URL`);
+  }
+
+  return [
+    {
+      ...sourceRange(bootstrap.body, filename),
+      replacement: `{\n    throw new Error("bootstrapDevelopmentApplication requires the development profile");\n}`,
+    },
+    { ...sourceRange(loaderImport, filename), replacement: "" },
+  ];
+}
+
+function verifyDevelopmentDefinitionsProfile(code: string, filename: string, browser: boolean) {
+  const parsed = parseSync(filename, code, { lang: "js", sourceType: "module", range: true });
+  const loader = functionDeclaration(parsed.program, "importDevelopmentDefinitions");
+  const imports: JsonRecord[] = [];
+
+  walkAst(parsed.program, (node) => {
+    if (node.type === "ImportExpression") imports.push(node);
+  });
+
+  if (
+    parsed.errors.length > 0 ||
+    !loader ||
+    loader.async !== false ||
+    loader.generator !== false ||
+    imports.length !== (browser ? 1 : 0)
+  )
+    fail(`${filename} lost its development definitions profile`);
+
+  if (!browser) return;
+
+  const nativeImport = imports[0];
+  const source = isRecord(nativeImport?.source) ? nativeImport.source : undefined;
+  const arguments_ = source && Array.isArray(source.arguments) ? source.arguments : [];
   const member = arguments_[0];
 
   if (
-    !isRecord(source) ||
-    source.type !== "CallExpression" ||
+    !nodeContains(loader.body, nativeImport) ||
+    source?.type !== "CallExpression" ||
     astIdentifier(source.callee) !== "__rewriteRelativeImportExtension" ||
     arguments_.length !== 2 ||
     !isRecord(member) ||
@@ -1832,14 +1893,8 @@ function productionDevelopmentBootstrapEdit(
     !isRecord(arguments_[1]) ||
     arguments_[1].type !== "Literal" ||
     arguments_[1].value !== true
-  ) {
+  )
     fail(`${filename} lost the selected managed definitions import shape`);
-  }
-
-  return {
-    ...sourceRange(bootstrap.body, filename),
-    replacement: `{\n    throw new Error("bootstrapDevelopmentApplication requires the development profile");\n}`,
-  };
 }
 
 interface InstrumentedWorkerLauncher {
@@ -2297,21 +2352,34 @@ export function projectProfileJavaScript(options: {
   }
 
   if (packageName === "hesperia" && relativePath === "runtime/application.js") {
-    const edit = productionDevelopmentBootstrapEdit(productionCode, productionPath, coverage);
+    const edits = productionDevelopmentBootstrapEdits(productionCode, productionPath, coverage);
 
-    productionDevelopmentBootstrapEdit(developmentCode, developmentPath, coverage);
-    productionCode = applySourceEdit(productionCode, edit);
-    productionMap = composeSourceEditMap(
-      result.production.code,
-      productionCode,
-      assertCompleteSourceMap(result.production.composedMap, productionMapPath),
-      pathToFileURL(productionPath).href,
-      pathToFileURL(productionMapPath).href,
-      pathToFileURL(productionPath).href,
-      pathToFileURL(productionMapPath).href,
-      edit,
-      `${packageName}/${relativePath}`,
-    );
+    productionDevelopmentBootstrapEdits(developmentCode, developmentPath, coverage);
+
+    for (const edit of edits) {
+      const previousCode = productionCode;
+
+      productionCode = applySourceEdit(previousCode, edit);
+      productionMap = composeSourceEditMap(
+        previousCode,
+        productionCode,
+        assertCompleteSourceMap(productionMap, productionMapPath),
+        pathToFileURL(productionPath).href,
+        pathToFileURL(productionMapPath).href,
+        pathToFileURL(productionPath).href,
+        pathToFileURL(productionMapPath).href,
+        edit,
+        `${packageName}/${relativePath}`,
+      );
+    }
+  }
+
+  if (packageName === "hesperia") {
+    if (relativePath === "runtime/development-definitions.browser.js")
+      verifyDevelopmentDefinitionsProfile(developmentCode, developmentPath, true);
+
+    if (relativePath === "runtime/development-definitions.native.js")
+      verifyDevelopmentDefinitionsProfile(developmentCode, developmentPath, false);
   }
 
   if (neutral && result.production.code !== result.development.code) {

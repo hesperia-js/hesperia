@@ -19,6 +19,21 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "imports": {
+    "#hesperia-development-definitions": {
+      "types": "./dist/runtime/development-definitions.browser.d.ts",
+      "development": {
+        "workerd": "./dist/development/runtime/development-definitions.native.js",
+        "bun": "./dist/development/runtime/development-definitions.native.js",
+        "node": "./dist/development/runtime/development-definitions.native.js",
+        "browser": "./dist/development/runtime/development-definitions.browser.js",
+        "default": "./dist/development/runtime/development-definitions.native.js"
+      },
+      "workerd": "./dist/runtime/development-definitions.native.js",
+      "bun": "./dist/runtime/development-definitions.native.js",
+      "node": "./dist/runtime/development-definitions.native.js",
+      "browser": "./dist/runtime/development-definitions.browser.js",
+      "default": "./dist/runtime/development-definitions.native.js"
+    },
     "#hesperia-style-link-media": {
       "types": "./dist/runtime/style-link-media.browser.d.ts",
       "development": {

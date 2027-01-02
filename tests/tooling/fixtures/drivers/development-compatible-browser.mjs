@@ -313,6 +313,23 @@ try {
 
       assert.equal(typeof started.observation.href, "string");
       assert.equal(candidate.abortedImport.href, new URL(String(started.observation.href)).href);
+
+      if (candidate.entry === firstCandidateEntry) {
+        const browserLoaderSites = Array.isArray(firstOffered.nativeImportSites)
+          ? firstOffered.nativeImportSites.filter(
+              (site) => isRecord(site) && site.siteId === firstOffered.definitionsImportSiteId,
+            )
+          : [];
+
+        assert.equal(browserLoaderSites.length, 1, "The served offer covers its browser loader");
+        assert.equal(started.observation.siteId, firstOffered.definitionsImportSiteId);
+        assert.equal(started.observation.assetAttemptId, firstOffered.offer);
+        assert.equal(
+          started.observation.href,
+          new URL(String(browserLoaderSites[0].href), candidate.entry.page.url()).href,
+        );
+      }
+
       assertAcknowledged(rejectedImport);
       assertAcknowledged(failedOffer);
       assert.equal(rejectedImport.observation.assetAttemptId, started.observation.assetAttemptId);
@@ -552,6 +569,33 @@ try {
       assert.equal(installedOfferRow.observation.offer, recoveryOffer.offer);
       assert.deepEqual(installedOfferRow.observation.base, recoveryOffer.base);
       assert.deepEqual(installedOfferRow.observation.candidate, recoveryOffer.candidate);
+
+      const loaderStarts = entry.control.rows.filter(
+        ({ observation }) =>
+          observation.root === proofRoot &&
+          observation.kind === "import-started" &&
+          observation.assetAttemptId === recoveryOffer.offer &&
+          observation.siteId === recoveryOffer.definitionsImportSiteId,
+      );
+
+      assert.equal(loaderStarts.length, 1, "The recovering offer started its covered import once");
+      const [loaderStart] = loaderStarts;
+
+      assert.ok(loaderStart);
+
+      const loaderSettlements = entry.control.rows.filter(
+        ({ observation }) =>
+          observation.root === proofRoot &&
+          observation.kind === "import-settled" &&
+          observation.assetAttemptId === recoveryOffer.offer &&
+          observation.importId === loaderStart.observation.importId,
+      );
+
+      assert.deepEqual(
+        loaderSettlements.map(({ observation }) => observation.outcome),
+        ["fulfilled"],
+        "The installed offer retains the covered import's successful settlement",
+      );
     }
 
     await entry.page.waitForFunction(
