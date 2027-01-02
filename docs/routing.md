@@ -90,6 +90,37 @@ still goes through route presentation.
 
 Constructing a router installs shared tracking for direct `history.pushState()` and `history.replaceState()` calls on its window. The current entry is recorded without adding a history entry. Direct browser-method calls retain their native behavior: they change history without rendering a route or dispatching `popstate`. A direct write that changes the entry URL, such as `replaceState()` adding a query, keeps the History and `PopStateEvent.state` projections on the author value after reload and traversal, even after the router releases its write-method patches. An explicit `navigate(location.href, { history: "none" })` adopts the current entry and its author state without writing another entry. Navigation API entry state is separate from classic History state and survives a document reload.
 
+Hesperia records Back and Forward state in a capture listener on `window`. This covers the browser buttons and gestures as well as script-driven traversal. Generated startup installs tracking before loading the application configuration and shell. If you construct a router yourself, construct it before registering listeners that can move the URL.
+
+If your application calls `window.dispatchEvent()` with a `new PopStateEvent(...)`, let Hesperia’s listener run first whenever you reuse the event or change the URL during dispatch. An earlier listener can read the previous delivery’s state on reuse. If it changes the URL, a later listener can see a different value for the same delivery. Reading `event.state` before the change alone cannot prevent both cases.
+
+What matters is **which listener runs first**. The browser delivers `popstate` directly to `window`. On some browsers, an ordinary listener registered earlier on that same window runs before Hesperia’s capture listener. Omitting `capture: true` does not establish the order.
+
+For a listener that runs before Hesperia, **track first or read `event.state` first** in either of these cases:
+
+- The listener dispatches a nested event whose handler can move the URL.
+- The listener directly calls `history.pushState()` and the browser’s `window.event` getter was already unavailable or shadowed when tracking started.
+
+Read while the traversal URL is current, before the push or nested dispatch:
+
+```ts
+window.addEventListener(
+  "popstate",
+  (event) => {
+    const state = event.state;
+
+    window.dispatchEvent(new CustomEvent("route-selected", { detail: state }));
+  },
+  { capture: true },
+);
+```
+
+The event keeps the author value after another push or disposal. A direct tracked push can use the browser getter captured at startup even if application code later shadows or reassigns `window.event`. In a nested listener that getter can point to the inner event. In the two cases above, changing the URL before either observer records the traversal can expose the underlying History record on a later first read if the browser supplies a separate copy. Equal fields cannot establish which URL received the event.
+
+A listener registered before tracking can keep a real Back or Forward event and call its ordinary `event.stopImmediatePropagation()` method without reading `state`. While tracking is active, Hesperia records the author value at that stop. Later reads keep the same value even after another traversal or disposal. The last lease restores the previous method lookup on `PopStateEvent.prototype`.
+
+A listener that calls a native method saved before tracking, or calls `Event.prototype.stopImmediatePropagation` directly, bypasses this observation. If it suppresses capture and no listener reads `event.state` before the entry changes, a first read later has no recorded delivery URL. The ordinary projection guarantee cannot cover that bypass. Read `event.state` at delivery or use the event’s ordinary method when retaining it.
+
 The browser performs structured cloning and validates whether a URL can update the current entry; receiver checks and synchronous History errors remain visible. For direct pushState() and replaceState() calls, an empty URL string (including an argument that converts to one), null, undefined, or an omitted URL keeps the current document URL. Non-empty relative URL strings resolve against document.baseURI, including an applicable base element. A replacement preserves the entry's identity; a push creates a distinct entry, including when application code makes a nested history call while its state is being cloned. Tracking is shared between callers and released after its final user is disposed, including when route cleanup throws. Generated startup installs tracking before evaluating the application shell and configuration; constructing a router later does not identify earlier history entries retroactively.
 
 Browser Back and Forward use the standard Navigation API when available. The
