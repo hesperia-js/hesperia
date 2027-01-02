@@ -436,3 +436,374 @@ test("unsettled disposal fails within the bound and continues to observe late cl
   expect(child.listenerCount("exit")).toBe(0);
   expect(lateErrors).toStrictEqual([lateFailure]);
 });
+
+test("initial activation waits for recognition and keeps healthy clients", async () => {
+  const clients = new WorkspaceClients();
+  const starting = deferred();
+  const recognition = deferred();
+  const recognizing = deferred();
+  const lateErrors: unknown[] = [];
+  let stops = 0;
+  let activated = false;
+  const activation = clients
+    .activate(
+      ["folder"],
+      async (key, startupFailed) => {
+        const started = await clients.start(
+          key,
+          {
+            start: () => starting.promise,
+            async retire() {
+              stops++;
+            },
+          },
+          startupFailed,
+        );
+
+        if (started) {
+          recognizing.resolve();
+
+          await recognition.promise;
+        }
+      },
+      (error) => lateErrors.push(error),
+    )
+    .then(() => {
+      activated = true;
+    });
+
+  try {
+    await nextTurn();
+
+    expect(activated).toBe(false);
+
+    starting.resolve();
+    await recognizing.promise;
+    await nextTurn();
+
+    expect(activated).toBe(false);
+    expect(clients.has("folder")).toBe(true);
+    expect(stops).toBe(0);
+
+    recognition.resolve();
+    await activation;
+
+    expect(activated).toBe(true);
+    expect(clients.canStart("new")).toBe(true);
+    expect(lateErrors).toStrictEqual([]);
+  } finally {
+    starting.resolve();
+    recognition.resolve();
+    await clients.finish();
+  }
+
+  expect(stops).toBe(1);
+});
+
+for (const failedChildFirst of [true, false]) {
+  test(
+    failedChildFirst
+      ? "activation retires its starting sibling after the failed child exits first"
+      : "activation retires its starting sibling after the sibling child exits first",
+    async () => {
+      const clients = new WorkspaceClients();
+      const failure = new Error("initial startup failed");
+      const failedOwner = new ClientRetirement();
+      const siblingOwner = new ClientRetirement();
+      const failedChild = new ServerChild(1);
+      const siblingChild = new ServerChild(2);
+      const failedStartup = deferred();
+      const siblingStartup = deferred();
+      const failedDisposing = deferred();
+      const siblingDisposing = deferred();
+      const recognized: string[] = [];
+      const lateErrors: unknown[] = [];
+      let admittedAfterFailure = false;
+      let settled = false;
+      let disposals = 0;
+
+      failedOwner.track(failedChild);
+      siblingOwner.track(siblingChild);
+
+      const outcome = clients
+        .activate(
+          ["failed", "sibling"],
+          async (key, startupFailed) => {
+            const failed = key === "failed";
+            const owner = failed ? failedOwner : siblingOwner;
+            const starting = failed ? failedStartup : siblingStartup;
+            const disposing = failed ? failedDisposing : siblingDisposing;
+            const started = await clients.start(
+              key,
+              {
+                start: () => owner.start(() => starting.promise),
+                retire: () =>
+                  owner.retire(async () => {
+                    disposals++;
+                    disposing.resolve();
+                  }),
+              },
+              startupFailed,
+            );
+
+            if (started) recognized.push(key);
+          },
+          (error) => lateErrors.push(error),
+        )
+        .finally(() => {
+          settled = true;
+        })
+        .catch((error: unknown) => error);
+
+      try {
+        expect(clients.has("failed")).toBe(true);
+        expect(clients.has("sibling")).toBe(true);
+
+        failedStartup.reject(failure);
+        await failedDisposing.promise;
+
+        expect(clients.canStart("new")).toBe(false);
+        expect(
+          await clients.start("new", {
+            async start() {
+              admittedAfterFailure = true;
+            },
+            retire: async () => {},
+          }),
+        ).toBe(false);
+        expect(admittedAfterFailure).toBe(false);
+
+        if (failedChildFirst) {
+          failedChild.exit();
+
+          await nextTurn();
+
+          expect(settled).toBe(false);
+
+          siblingStartup.resolve();
+          await siblingDisposing.promise;
+
+          siblingChild.exit();
+        } else {
+          siblingStartup.resolve();
+          await siblingDisposing.promise;
+
+          siblingChild.exit();
+
+          await nextTurn();
+
+          expect(settled).toBe(false);
+
+          failedChild.exit();
+        }
+
+        expect(await outcome).toBe(failure);
+        expect(disposals).toBe(2);
+        expect(recognized).toStrictEqual([]);
+        expect(lateErrors).toStrictEqual([]);
+      } finally {
+        failedStartup.resolve();
+        siblingStartup.resolve();
+
+        if (failedChild.exitCode === null) failedChild.exit();
+        if (siblingChild.exitCode === null) siblingChild.exit();
+
+        await outcome;
+      }
+    },
+  );
+}
+
+test("initial recognition failure retires the already started client", async () => {
+  const clients = new WorkspaceClients();
+  const owner = new ClientRetirement();
+  const child = new ServerChild(1);
+  const recognition = deferred();
+  const recognizing = deferred();
+  const disposing = deferred();
+  const failure = new Error("language recognition failed");
+  const lateErrors: unknown[] = [];
+  let settled = false;
+
+  owner.track(child);
+
+  const outcome = clients
+    .activate(
+      ["folder"],
+      async (key, startupFailed) => {
+        const started = await clients.start(
+          key,
+          {
+            start: () => owner.start(async () => {}),
+            retire: () =>
+              owner.retire(async () => {
+                disposing.resolve();
+              }),
+          },
+          startupFailed,
+        );
+
+        if (started) {
+          recognizing.resolve();
+
+          await recognition.promise;
+        }
+      },
+      (error) => lateErrors.push(error),
+    )
+    .finally(() => {
+      settled = true;
+    })
+    .catch((error: unknown) => error);
+
+  try {
+    await recognizing.promise;
+
+    expect(clients.has("folder")).toBe(true);
+
+    recognition.reject(failure);
+    await disposing.promise;
+    await nextTurn();
+
+    expect(settled).toBe(false);
+    expect(clients.canStart("folder")).toBe(false);
+
+    child.exit();
+
+    expect(await outcome).toBe(failure);
+    expect(lateErrors).toStrictEqual([]);
+  } finally {
+    recognition.resolve();
+
+    if (child.exitCode === null) child.exit();
+
+    await outcome;
+  }
+});
+
+test("initial activation retains distinct later startup and retirement errors", async () => {
+  const clients = new WorkspaceClients();
+  const firstStartup = deferred();
+  const laterStartup = deferred();
+  const firstDisposal = deferred();
+  const firstDisposing = deferred();
+  const laterDisposing = deferred();
+  const firstOwner = new ClientRetirement();
+  const laterOwner = new ClientRetirement();
+  const first = new Error("first initialization failed");
+  const later = new Error("later initialization failed");
+  const cleanup = new Error("first disposal failed");
+  const lateErrors: unknown[] = [];
+  const outcome = clients
+    .activate(
+      ["first", "later"],
+      async (key, startupFailed) => {
+        const primary = key === "first";
+        const owner = primary ? firstOwner : laterOwner;
+        const starting = primary ? firstStartup : laterStartup;
+        const disposing = primary ? firstDisposing : laterDisposing;
+
+        await clients.start(
+          key,
+          {
+            start: () => owner.start(() => starting.promise),
+            retire: () =>
+              owner.retire(async () => {
+                disposing.resolve();
+
+                if (primary) await firstDisposal.promise;
+              }),
+          },
+          startupFailed,
+        );
+      },
+      (error) => lateErrors.push(error),
+    )
+    .catch((error: unknown) => error);
+
+  try {
+    firstStartup.reject(first);
+    await firstDisposing.promise;
+
+    laterStartup.reject(later);
+    await laterDisposing.promise;
+
+    firstDisposal.reject(cleanup);
+
+    const error = await outcome;
+
+    if (!(error instanceof AggregateError)) {
+      throw new Error("Expected grouped activation failures");
+    }
+
+    expect(error.errors).toHaveLength(3);
+    expect(error.errors[0]).toBe(first);
+    expect(error.errors[1]).toBe(later);
+    expect(error.errors[2]).toBe(cleanup);
+    expect(lateErrors).toStrictEqual([]);
+  } finally {
+    firstStartup.resolve();
+    laterStartup.resolve();
+    firstDisposal.resolve();
+    await outcome;
+  }
+});
+
+test("initial activation reports a startup rejection after its retirement deadline", async () => {
+  const clients = new WorkspaceClients();
+  const owner = new ClientRetirement(5);
+  const early = deferred();
+  const pending = deferred();
+  const failure = new Error("initial attachment failed");
+  const late = new Error("late initialization failed");
+  const lateErrors: unknown[] = [];
+  const outcome = clients
+    .activate(
+      ["early", "pending"],
+      async (key, startupFailed) => {
+        if (key === "early") return early.promise;
+
+        await clients.start(
+          key,
+          {
+            start: () => owner.start(() => pending.promise),
+            retire: () => owner.retire(async () => {}),
+          },
+          startupFailed,
+        );
+      },
+      (error) => lateErrors.push(error),
+    )
+    .catch((error: unknown) => error);
+
+  try {
+    expect(clients.has("pending")).toBe(true);
+
+    early.reject(failure);
+
+    const error = await outcome;
+
+    if (!(error instanceof AggregateError)) {
+      throw new Error("Expected bounded activation refusal");
+    }
+
+    expect(error.errors).toHaveLength(2);
+    expect(error.errors[0]).toBe(failure);
+    expect(error.errors[1]).toBeInstanceOf(Error);
+    expect(error.errors[1].message).toBe(
+      "Language client startup did not settle before retirement",
+    );
+    expect(lateErrors).toStrictEqual([]);
+
+    pending.reject(late);
+    await nextTurn();
+
+    expect(lateErrors).toHaveLength(1);
+    expect(lateErrors[0]).toBe(late);
+    expect(error.errors).toHaveLength(2);
+  } finally {
+    early.resolve();
+    pending.resolve();
+    await outcome;
+  }
+});

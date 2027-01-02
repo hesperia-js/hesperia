@@ -20,10 +20,20 @@ async function waitWithin(work: PromiseLike<unknown>, timeout: number, failure: 
   }
 }
 
+const clientFailureGroups = new WeakSet<AggregateError>();
+
+function groupFailures(failures: unknown[], message: string): AggregateError {
+  const group = new AggregateError(failures, message);
+
+  clientFailureGroups.add(group);
+
+  return group;
+}
+
 function throwFailures(failures: unknown[], message: string): void {
   if (failures.length === 1) throw failures[0];
 
-  if (failures.length > 1) throw new AggregateError(failures, message);
+  if (failures.length > 1) throw groupFailures(failures, message);
 }
 
 /** Join the protocol disposal and the children launched by one language client. */
@@ -168,7 +178,62 @@ export class WorkspaceClients<Client extends WorkspaceClient = WorkspaceClient> 
     return !this.#deactivation && !this.has(key);
   }
 
-  async start(key: string, client: Client): Promise<boolean> {
+  async activate<Folder>(
+    folders: readonly Folder[],
+    attach: (folder: Folder, startupFailed: (error: unknown) => void) => Promise<void>,
+    reportLateFailure: (error: unknown) => void,
+  ): Promise<void> {
+    const failed = Promise.withResolvers<void>();
+    const failures: unknown[] = [];
+    let retirement: Promise<void> | undefined;
+    let finished = false;
+    const record = (error: unknown): void => {
+      if (error instanceof AggregateError && clientFailureGroups.has(error)) {
+        for (const failure of error.errors) record(failure);
+
+        return;
+      }
+
+      if (failures.some((failure) => Object.is(failure, error))) return;
+
+      failures.push(error);
+
+      if (finished) reportLateFailure(error);
+    };
+    const fail = (error: unknown): void => {
+      record(error);
+
+      if (retirement) return;
+
+      retirement = this.finish().catch(record);
+      failed.resolve();
+    };
+    const attaching = Promise.all(
+      folders.map(async (folder) => {
+        try {
+          await attach(folder, fail);
+        } catch (error) {
+          fail(error);
+        }
+      }),
+    );
+
+    await Promise.race([attaching, failed.promise]);
+
+    if (!retirement) return;
+
+    // Retirement bounds the wait. A remaining attachment still has its failure observer.
+    await retirement;
+    finished = true;
+
+    throwFailures(failures, "Hesperia extension activation failed");
+  }
+
+  async start(
+    key: string,
+    client: Client,
+    startupFailed?: (error: unknown) => void,
+  ): Promise<boolean> {
     if (!this.canStart(key)) return false;
 
     const entry: WorkspaceClientEntry<Client> = { client };
@@ -182,6 +247,9 @@ export class WorkspaceClients<Client extends WorkspaceClient = WorkspaceClient> 
 
       entry.startupFailure = startup;
 
+      // Close failed activation before waiting for this client's own retirement.
+      startupFailed?.(error);
+
       try {
         await this.#retire(key, entry);
       } catch (retirementError) {
@@ -189,7 +257,7 @@ export class WorkspaceClients<Client extends WorkspaceClient = WorkspaceClient> 
           throw retirementError;
         }
 
-        throw new AggregateError([error, retirementError], "Failed to start and retire Hesperia");
+        throw groupFailures([error, retirementError], "Failed to start and retire Hesperia");
       }
 
       throw error;

@@ -61,7 +61,10 @@ const clients = new WorkspaceClients<WorkspaceLanguageClient>();
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   if (!vscode.workspace.isTrusted) return;
 
-  async function attach(folder: vscode.WorkspaceFolder): Promise<void> {
+  async function attach(
+    folder: vscode.WorkspaceFolder,
+    startupFailed?: (error: unknown) => void,
+  ): Promise<void> {
     const key = folder.uri.toString();
 
     if (!clients.canStart(key) || folder.uri.scheme !== "file") return;
@@ -160,7 +163,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       clientOptions,
     );
 
-    if (!(await clients.start(key, client))) return;
+    if (!(await clients.start(key, client, startupFailed))) return;
 
     for (const document of vscode.workspace.textDocuments) await recognize(document);
   }
@@ -208,7 +211,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
-  await Promise.all((vscode.workspace.workspaceFolders ?? []).map(attach));
+  await clients.activate(vscode.workspace.workspaceFolders ?? [], attach, (error) => {
+    console.error("Late Hesperia extension activation failure", error);
+  });
 }
 
 function isAuthoredPath(folder: vscode.WorkspaceFolder, filename: string): boolean {
