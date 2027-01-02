@@ -177,6 +177,7 @@ class CleanupRetirementCycleFault extends Error {
 interface ActiveOwnerRetirements {
   readonly operations: Set<OwnerRetirementOperation>;
   sharedDepth: number | undefined;
+  topologyVersion: number;
 }
 
 const ownerRetirementOperations = new WeakMap<RuntimeContext, ActiveOwnerRetirements>();
@@ -372,13 +373,14 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     ownerRetirementOperations.set(initiator.context, {
       operations: new Set([operation]),
       sharedDepth: retirementDepth(initiator),
+      topologyVersion: 0,
     });
 
     return;
   }
 
   // At equal depth no pending initiator can be an ancestor of another, even across lists.
-  const { sharedDepth } = active;
+  const { sharedDepth, topologyVersion } = active;
 
   if (sharedDepth !== undefined && sharedDepth === retirementDepth(initiator)) {
     active.operations.add(operation);
@@ -411,8 +413,9 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   for (const candidate of pending) {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
+    // Registering a Promise dependency can run a constructor getter that moves an owner.
     const hasIntermediateOperation =
-      sharedDepth === undefined &&
+      (sharedDepth === undefined || active.topologyVersion !== topologyVersion) &&
       pending.some(
         (intermediate) =>
           intermediate !== candidate &&
@@ -686,7 +689,10 @@ export class Owner {
     // A cleanup can suspend a subtree and move an owner with a pending retirement.
     const active = ownerRetirementOperations.get(this.context);
 
-    if (active) active.sharedDepth = undefined;
+    if (active) {
+      active.sharedDepth = undefined;
+      active.topologyVersion++;
+    }
 
     this.parentOwner = parent;
 
