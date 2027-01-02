@@ -15,6 +15,7 @@ import {
 
 interface Work {
   readonly owner: Owner;
+  effectIndex: number;
   observer: Observer | undefined;
   readonly run: () => unknown;
   initial: boolean;
@@ -72,6 +73,8 @@ export class Scheduler {
   effect(owner: Owner, run: Effect): void {
     const task = this.createWork(owner, run);
     const effects = this.effects.get(owner) ?? [];
+
+    task.effectIndex = effects.length;
 
     effects.push(task);
 
@@ -241,7 +244,7 @@ export class Scheduler {
 
         if (this.renders.has(task)) this.renders.delete(task);
 
-        if (this.effects.get(owner)?.includes(task)) {
+        if (this.isRegisteredEffect(task)) {
           task.initial = true;
 
           this.pendingEffects.add(task);
@@ -310,6 +313,7 @@ export class Scheduler {
 
     const work: Work = {
       owner,
+      effectIndex: -1,
       run,
       observer: undefined,
       initial: true,
@@ -342,7 +346,7 @@ export class Scheduler {
       const remaining = this.works.get(owner);
 
       if (remaining) {
-        const index = remaining.indexOf(work);
+        const index = remaining.lastIndexOf(work);
 
         if (index >= 0) remaining.splice(index, 1);
 
@@ -445,14 +449,44 @@ export class Scheduler {
       this.flushDom(true);
 
       const ordered: Work[] = [];
+      let visitTree = true;
 
-      this.visit(this.root, (owner) => {
-        if (!owner.isCommitted()) return;
+      // A small batch from one registered owner can use its append-only order.
+      if (this.pendingEffects.size > 0 && this.pendingEffects.size <= 32) {
+        const pending = [...this.pendingEffects];
+        const first = pending[0]!;
+        const group = this.effects.get(first.owner);
 
-        for (const task of this.effects.get(owner) ?? []) {
-          if (this.pendingEffects.has(task)) ordered.push(task);
+        if (
+          group &&
+          pending.every((task) => task.owner === first.owner && group[task.effectIndex] === task)
+        ) {
+          let owner: Owner | null = first.owner;
+
+          while (owner && owner !== this.root && owner.parent?.children.includes(owner)) {
+            owner = owner.parent;
+          }
+
+          if (owner === this.root) {
+            visitTree = false;
+
+            if (first.owner.isCommitted()) {
+              pending.sort((a, b) => a.effectIndex - b.effectIndex);
+              ordered.push(...pending);
+            }
+          }
         }
-      });
+      }
+
+      if (visitTree) {
+        this.visit(this.root, (owner) => {
+          if (!owner.isCommitted()) return;
+
+          for (const task of this.effects.get(owner) ?? []) {
+            if (this.pendingEffects.has(task)) ordered.push(task);
+          }
+        });
+      }
 
       for (const task of ordered) {
         if (!task.owner.isCommitted()) continue;
@@ -517,13 +551,17 @@ export class Scheduler {
     return [...this.pendingEffects].some((task) => task.active && task.owner.isCommitted());
   }
 
+  private isRegisteredEffect(task: Work): boolean {
+    return task.effectIndex >= 0 && this.effects.get(task.owner)?.[task.effectIndex] === task;
+  }
+
   private makeObserver(task: Work): Observer {
     return createObserver({
       notify: () => {
         if (task.active) {
           if (task.owner.state === "suspended") return;
 
-          if (this.effects.get(task.owner)?.includes(task)) {
+          if (this.isRegisteredEffect(task)) {
             this.pendingEffects.add(task);
 
             this.requestEffects();
