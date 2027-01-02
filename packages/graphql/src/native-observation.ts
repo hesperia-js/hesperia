@@ -1,7 +1,6 @@
 import type { Cache, InMemoryCache, OperationVariables, TypedDocumentNode } from "@apollo/client";
 import type { NativeQueryObservation } from "hesperia/runtime";
 import { canonicalStringify } from "@apollo/client/utilities";
-import { batch } from "aeolia/reactive";
 import {
   getOperationAST,
   valueFromASTUntyped,
@@ -18,7 +17,7 @@ import {
 import { sameVariables, type QueryRefresh } from "./query-publication.ts";
 
 interface PreparedReader {
-  readonly reconcile: () => void;
+  readonly reconcile: (ordinary: boolean) => void;
 }
 
 interface ObservationBroadcast {
@@ -56,7 +55,11 @@ interface ObservationReads {
   readonly separateLayers: () => boolean;
   revision: number;
   snapshot: ReturnType<InMemoryCache["extract"]> | undefined;
-  readonly delivered: Map<DocumentNode, { result: unknown; variables: OperationVariables }>;
+  readonly previous: ObservationReads | undefined;
+  readonly sampled: Set<BaseReader>;
+  deliveries?: Map<BaseReader, (outward: boolean) => void>;
+  outwardRevision?: number | undefined;
+  selectionErrors?: Set<unknown>;
   readonly metadata: Map<DocumentNode, WeakMap<object, MetadataCheck[]>>;
   readonly documents: Map<
     DocumentNode,
@@ -85,21 +88,39 @@ export function withObservationReads<T>(
 ): T {
   const state = observationBroadcast(cache);
   const previous = state.reads;
-
-  state.reads = {
+  const reads: ObservationReads = {
     separateLayers,
     revision: state.revision,
     snapshot: undefined,
-    delivered: new Map(),
+    previous,
+    sampled: new Set(),
     metadata: new Map(),
     documents: new Map(),
   };
 
+  state.reads = reads;
+
+  let result: T;
+
   try {
-    return run();
+    result = run();
+  } catch (cause) {
+    const errors = reads.selectionErrors;
+
+    if (!errors) throw cause;
+    errors.delete(cause);
+    if (!errors.size) throw cause;
+
+    throw new AggregateError([cause, ...errors], "Apollo delivery and selection reads failed");
   } finally {
     state.reads = previous;
   }
+
+  const errors = reads.selectionErrors;
+
+  if (!errors) return result;
+  if (errors.size === 1) throw errors.values().next().value;
+  throw new AggregateError(errors, "Apollo selection reads failed");
 }
 
 function currentObservationReads(state: ObservationBroadcast): ObservationReads | undefined {
@@ -108,7 +129,7 @@ function currentObservationReads(state: ObservationBroadcast): ObservationReads 
   if (reads && reads.revision !== state.revision) {
     reads.documents.clear();
     reads.metadata.clear();
-    reads.delivered.clear();
+    reads.sampled.clear();
     reads.snapshot = undefined;
     reads.revision = state.revision;
   }
@@ -149,6 +170,25 @@ function readObservation<TData>(
   } catch (cause) {
     if (revision === state.revision) entries.set(key, { cause });
     throw cause;
+  }
+}
+
+// Only extra selection reads are deferred. A failed read supplies no sample;
+// let Apollo run its own Watches and eligible hooks before reporting the error.
+function sampleSelection<TData>(
+  cache: InMemoryCache,
+  query: DocumentNode,
+  variables: OperationVariables,
+  optimistic: boolean,
+): Cache.DiffResult<TData> | undefined {
+  try {
+    return readObservation<TData>(cache, query, variables, optimistic);
+  } catch (cause) {
+    const reads = observationBroadcast(cache).reads;
+
+    if (!reads) throw cause;
+    (reads.selectionErrors ??= new Set()).add(cause);
+    return;
   }
 }
 
@@ -318,13 +358,22 @@ function currentObservationDiff(cache: InMemoryCache, diff: object): boolean {
 }
 
 /** Recheck only samples published ahead of their Apollo watch. @internal */
-export function beginObservationBroadcast(cache: InMemoryCache): void {
+export function beginObservationBroadcast(
+  cache: InMemoryCache,
+  ordinary = false,
+  refresh?: QueryRefresh,
+): void {
   const state = observationBroadcast(cache);
 
   invalidateObservationReads(cache);
   const generation = ++state.generation;
 
-  if (state.reconciling || !state.pending.size) return;
+  // Apollo can skip an equal Watch after confirmation. Let the authenticated
+  // refresh claim its changed diff before that pending reader reconciles it
+  // as an ordinary sample and consumes the request's publication boundary.
+  if (refresh) prepareRefresh(cache, refresh);
+
+  if (state.generation !== generation || state.reconciling || !state.pending.size) return;
   state.reconciling = true;
 
   try {
@@ -332,7 +381,7 @@ export function beginObservationBroadcast(cache: InMemoryCache): void {
 
     for (const reader of cohort) {
       if (state.generation !== generation) break;
-      if (state.pending.has(reader)) reader.reconcile();
+      if (state.pending.has(reader)) reader.reconcile(ordinary);
     }
   } finally {
     state.reconciling = false;
@@ -384,13 +433,20 @@ function sameSample(a: unknown, b: unknown, seen = new Set<object>()): boolean {
 interface BaseReader extends PreparedReader {
   readonly project: (active: boolean) => void;
   readonly observe: (diff: Cache.DiffResult<unknown>) => void;
-  readonly inspectPolicy: () => void;
+  readonly sample: (reason: "policy" | "early") => void;
   readonly input: unknown;
   readonly confirm: (confirmation: QueryConfirmation) => void;
   readonly publish: (refresh: QueryRefresh, correction: boolean) => boolean;
 }
 
+const internalObservers = new WeakSet<object>();
 const cacheBases = new WeakMap<InMemoryCache, Set<BaseReader>>();
+
+/** @internal */
+export function hasBaseReaders(cache: InMemoryCache): boolean {
+  return !!cacheBases.get(cache)?.size;
+}
+
 const projecting = new WeakSet<InMemoryCache>();
 
 /** Fold the live cache layers into peer Stores before Apollo enters its outward Watches. @internal */
@@ -410,42 +466,92 @@ export function preparePeerPredictions(cache: InMemoryCache, active: boolean): v
   }
 }
 
-// Reuse Apollo's actual diff for ordinary base edits. The first application
-// Watch can precede every mounted consumer, and a veto can prevent a later
-// Watch from seeing the return to its last accepted value.
+// A provider Watch can run before the first application callback. Retain its
+// actual diff until that boundary, or admit it normally if Apollo never calls
+// out. Nested broadcasts have their own scope and supersede the older samples.
+export function withObservedEdits(cache: InMemoryCache, broadcast: () => void): void {
+  const state = observationBroadcast(cache);
+  const scope = state.reads;
+
+  if (!scope) return broadcast();
+  scope.deliveries ??= new Map();
+  const deliveries = scope.deliveries;
+
+  try {
+    broadcast();
+  } finally {
+    delete scope.deliveries;
+    for (const deliver of deliveries.values()) deliver(false);
+  }
+}
+
+// An application Watch may select only part of a mounted query. Reuse real
+// provider deliveries and Apollo's matching diff before reading missing selections.
 export function prepareObservedEdit(
   cache: InMemoryCache,
   watch: Cache.WatchOptions,
   diff: Cache.DiffResult<unknown>,
+  applicationHook: boolean,
+  previous?: Cache.DiffResult<unknown>,
 ): void {
   const state = observationBroadcasts.get(cache);
+  const active = cacheBases.get(cache);
 
-  if (!state || !diff.complete || (watch.optimistic && state.reads?.separateLayers())) return;
-  if (watch.id !== undefined && watch.id !== "ROOT_QUERY") return;
-  const readers = state.watched.get(watch.query);
+  if (!state || !active?.size || !currentObservationDiff(cache, diff)) return;
+  if (!applicationHook && internalObservers.has(watch.callback)) return;
 
-  if (!readers || !currentObservationDiff(cache, diff)) return;
+  const scope = currentObservationReads(state);
+  const sampled = scope?.sampled;
 
-  // Apollo creates a separate diff envelope for each Watch even when all
-  // identical selections share the same cached result. Publish that cohort once.
-  const handled = currentObservationReads(state)?.delivered;
-  const prior = handled?.get(watch.query);
+  // Unregister removes each retired reader from every open scope, so the
+  // samples here are always a subset of the live readers for this revision.
+  if (sampled?.size === active.size) return;
+
+  // Apollo also calls onWatchUpdated for a recomputation whose result is
+  // unchanged. Without an application hook that Watch has no delivery.
+  if (!applicationHook && previous && sameSample(previous.result, diff.result)) return;
+
+  const matching =
+    diff.complete &&
+    (watch.id === undefined || watch.id === "ROOT_QUERY") &&
+    !(watch.optimistic && state.reads?.separateLayers())
+      ? state.watched.get(watch.query)
+      : undefined;
   const variables = watch.variables ?? {};
-
-  if (prior && Object.is(prior.result, diff.result) && sameVariables(prior.variables, variables))
-    return;
-
-  handled?.set(watch.query, { result: diff.result, variables });
   const generation = state.generation;
-  const cohort = [...readers];
+  const snapshot = [...active];
 
-  batch(() => {
-    for (const reader of cohort) {
+  const previousOutward = scope?.outwardRevision;
+
+  if (scope) scope.outwardRevision = state.revision;
+
+  try {
+    for (const reader of snapshot) {
       if (generation !== state.generation) return;
+      if (!active.has(reader) || sampled?.has(reader)) continue;
 
-      if (readers.has(reader) && sameVariables(reader.input, variables)) reader.observe(diff);
+      const deliver = scope?.deliveries?.get(reader);
+
+      if (deliver) {
+        scope?.deliveries?.delete(reader);
+        sampled?.add(reader);
+        deliver(true);
+        continue;
+      }
+
+      const direct = matching?.has(reader) && sameVariables(reader.input, variables);
+
+      // Comparing application variables can reenter before this sample is claimed.
+      if (generation !== state.generation) return;
+      if (!active.has(reader)) continue;
+      sampled?.add(reader);
+
+      if (direct) reader.observe(diff);
+      else reader.sample("early");
     }
-  });
+  } finally {
+    if (scope) scope.outwardRevision = previousOutward;
+  }
 }
 
 // A modify can invalidate a read through fields absent from its document.
@@ -461,7 +567,7 @@ export function preparePolicyEdits(cache: InMemoryCache): void {
 
   for (const reader of cohort) {
     if (generation !== observationGeneration(cache)) return;
-    if (readers.has(reader)) reader.inspectPolicy();
+    if (readers.has(reader)) reader.sample("policy");
   }
 }
 
@@ -569,14 +675,17 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
     owner.terminations.add(terminate);
 
     try {
+      const notify = (event: Cache.DiffResult<TData>) => {
+        if (!retired) receiver.notify(event);
+      };
+
+      internalObservers.add(notify);
       const remove = cache.watch<TData, TVariables>({
         query: document,
         variables,
         optimistic,
         immediate: true,
-        callback: (event) => {
-          if (!retired) receiver.notify(event);
-        },
+        callback: notify,
       });
 
       if (retired) remove();
@@ -604,7 +713,11 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
       if (mapped.kind === "incomplete") return { ...mapped, partial: { data: event.diff.result } };
 
       const publication = event.rawPublication
-        ? { ...mapped, rawPublication: true as const }
+        ? {
+            ...mapped,
+            rawPublication: true as const,
+            ...(event.refreshPublication ? { refreshPublication: true as const } : {}),
+          }
         : mapped;
 
       if (event.supersedesExecution)
@@ -623,11 +736,27 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
         (notice) => receiver.notify(notice),
       );
 
+      // An edit can arrive after Apollo has returned from broadcasting the response
+      // but before the selected Store settles that same request. A peer document
+      // has no authority over a different execution, even on a shared entity.
+      let refreshedExecution: object | undefined;
+      const edit = (diff: Cache.DiffResult<TData>, outward = false) => {
+        const execution = refreshedExecution;
+
+        refreshedExecution = undefined;
+        receiver.notify({
+          diff,
+          supplied: [],
+          ...(outward ? { rawPublication: true as const } : {}),
+          ...(execution ? { supersedesExecution: execution } : {}),
+        });
+      };
+
       let previous: Cache.DiffResult<TData> | undefined;
       let prepared: Cache.DiffResult<TData> | undefined;
       let wasPrepared = false;
-      const pending = observationBroadcast(cache).pending;
-      const readers = observationBroadcast(cache).watched;
+      const state = observationBroadcast(cache);
+      const { pending, watched: readers } = state;
       let projected: Cache.DiffResult<TData> | undefined;
       const reader: BaseReader = {
         input: variables,
@@ -659,17 +788,26 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
           projected = visible;
           receiver.project({ base: { data: base.result }, visible: { data: visible.result } });
         },
-        inspectPolicy() {
-          if (!previous?.complete || !hasCustomRead(cache, document, variables, previous.result))
+        sample(reason) {
+          if (owner.stopped() || !previous) return;
+
+          if (
+            reason === "policy" &&
+            (!previous.complete || !hasCustomRead(cache, document, variables, previous.result))
+          )
             return;
 
-          const diff = readObservation<TData>(cache, document, variables, false);
+          const diff = sampleSelection<TData>(cache, document, variables, false);
 
-          if (diff && cacheBases.get(cache)?.has(reader)) this.observe(diff);
+          // A policy preflight can reenter, but it is not an application
+          // delivery. Keep the revision's diff for the real Watch traversal.
+          if (reason === "early" && diff && cacheBases.get(cache)?.has(reader)) this.observe(diff);
         },
         observe(event) {
-          if (owner.stopped() || !previous?.complete || !event.complete) return;
-          if (sameSample(previous.result, event.result)) return;
+          // An incomplete Watch keeps the last good Store. When the selection
+          // fills again, even an equal result must close that incomplete sample.
+          if (owner.stopped() || !previous || !event.complete) return;
+          if (previous.complete && sameSample(previous.result, event.result)) return;
 
           const diff = event as Cache.DiffResult<TData>;
 
@@ -677,20 +815,15 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
           prepared = diff;
           wasPrepared = true;
           pending.add(reader);
-          receiver.notify({ diff, supplied: [], rawPublication: true });
+          edit(diff, true);
         },
-        reconcile() {
+        reconcile(ordinary) {
           const prior = previous;
           const generation = observationGeneration(cache);
 
           if (owner.stopped() || !prior?.complete) return;
-          let diff: Cache.DiffResult<TData> | undefined;
 
-          try {
-            diff = readObservation<TData>(cache, document, variables, false);
-          } catch {
-            return;
-          }
+          const diff = sampleSelection<TData>(cache, document, variables, false);
 
           if (
             !diff ||
@@ -701,9 +834,26 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
           )
             return;
 
-          previous = diff;
-          prepared = diff;
-          receiver.notify({ diff, supplied: [], rawPublication: true });
+          // If an earlier callback edits again before this Watch runs, the
+          // correction has the same admission boundary as the new edit. Its
+          // memoized Watch can be skipped, so retain this exact selection.
+          const apply = (outward: boolean) => {
+            if (
+              generation !== observationGeneration(cache) ||
+              previous !== prior ||
+              !pending.has(reader)
+            )
+              return;
+
+            previous = diff;
+            prepared = diff;
+            edit(diff, outward);
+          };
+
+          if (ordinary && state.reads) {
+            state.reads.deliveries ??= new Map();
+            state.reads.deliveries.set(reader, apply);
+          } else apply(false);
         },
         confirm(confirmation) {
           if (owner.stopped() || !previous?.complete || !cacheBases.get(cache)?.has(reader)) return;
@@ -736,6 +886,7 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
           prepared = diff;
           wasPrepared = true;
           pending.add(reader);
+          refreshedExecution = undefined;
           primary.confirm(diff, confirmation.fields);
         },
         publish(refresh, correction) {
@@ -768,15 +919,31 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
           wasPrepared = true;
           pending.add(reader);
 
+          refreshedExecution = selected ? refresh.execution : undefined;
+
           receiver.notify({
             diff,
             supplied: [],
             rawPublication: true,
+            refreshPublication: true,
             ...(correction && selected ? { supersedesExecution: refresh.execution } : {}),
           });
 
           return true;
         },
+      };
+
+      const unregister = () => {
+        if (cacheBases.get(cache)?.delete(reader)) {
+          for (let scope = state.reads; scope; scope = scope.previous) {
+            scope.sampled.delete(reader);
+            scope.deliveries?.delete(reader);
+          }
+        }
+
+        readers.get(document)?.delete(reader);
+        pending.delete(reader);
+        primary.stop();
       };
 
       try {
@@ -797,24 +964,62 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
                 return;
 
               previous = current;
+              refreshedExecution = undefined;
               primary.receive(current);
               return;
             }
 
             const alreadySent =
               prepared?.complete && event.complete && sameSample(prepared.result, event.result);
+            const deliveries = state.reads?.deliveries;
+
+            if (
+              !alreadySent &&
+              event.complete &&
+              deliveries &&
+              cacheBases.get(cache)?.has(reader)
+            ) {
+              // Reconcile if a policy starts a nested edit after Apollo has
+              // recorded this result but before it reaches the application.
+              wasPrepared = true;
+              pending.add(reader);
+              deliveries.set(reader, (outward) => {
+                if (!currentObservationDiff(cache, event) || !cacheBases.get(cache)?.has(reader))
+                  return;
+
+                previous = event;
+                prepared = undefined;
+                pending.delete(reader);
+
+                if (outward) {
+                  // Preserve the selected refresh identity until edit consumes it.
+                  edit(event, true);
+                } else {
+                  refreshedExecution = undefined;
+                  primary.receive(event);
+                }
+              });
+              return;
+            }
+
+            // A reader enrolled during this preparation has no place in the
+            // captured cohort. Its immediate diff must precede the same callback.
+            const initialOutward =
+              previous === undefined &&
+              event.complete &&
+              owner.prepareDisplay &&
+              state.reads?.outwardRevision === state.revision;
 
             previous = event;
             prepared = undefined;
             pending.delete(reader);
 
-            if (!alreadySent) primary.receive(event);
+            if (alreadySent) return;
+            refreshedExecution = undefined;
+            primary.receive(event, initialOutward);
           },
           terminate(cause) {
-            cacheBases.get(cache)?.delete(reader);
-            readers.get(document)?.delete(reader);
-            pending.delete(reader);
-            primary.stop();
+            unregister();
             receiver.terminate(cause);
           },
         });
@@ -834,10 +1039,7 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
         }
 
         return () => {
-          readers.get(document)?.delete(reader);
-          cacheBases.get(cache)?.delete(reader);
-          pending.delete(reader);
-          primary.stop();
+          unregister();
           stop();
         };
       } catch (cause) {
@@ -899,13 +1101,7 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
         refresh() {
           if (!active || owner.stopped()) return;
           const generation = observationGeneration(cache);
-          let diff: Cache.DiffResult<TData> | undefined;
-
-          try {
-            diff = readObservation<TData>(cache, document, variables, true);
-          } catch {
-            return;
-          }
+          const diff = sampleSelection<TData>(cache, document, variables, true);
 
           if (
             !diff ||

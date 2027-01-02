@@ -8,6 +8,17 @@ import { readNativeGraphBridgeFailure } from "@hesperia/hosting/internal";
 import { prepareBuild, ProjectError, writeBuild } from "@hesperia/tooling";
 import { Hono } from "hono";
 
+/** @param {"imports-ready" | "prepare" | "publish" | "read-capture" | "verify-capture" | "create-host" | "bind-listener"} phase */
+function reportStartup(phase) {
+  try {
+    process.stderr.write("Query startup phase " + phase + "\n");
+  } catch {
+    // Keep the original startup outcome when reporting fails.
+  }
+}
+
+reportStartup("imports-ready");
+
 const [root, ...extra] = process.argv.slice(2);
 
 if (!root || !isAbsolute(root) || extra.length !== 0)
@@ -16,7 +27,13 @@ if (!root || !isAbsolute(root) || extra.length !== 0)
 let buildDirectory;
 
 try {
-  buildDirectory = await writeBuild(root, await prepareBuild(root));
+  reportStartup("prepare");
+
+  const prepared = await prepareBuild(root);
+
+  reportStartup("publish");
+
+  buildDirectory = await writeBuild(root, prepared);
 } catch (error) {
   try {
     if (error instanceof ProjectError)
@@ -37,7 +54,11 @@ try {
   throw error;
 }
 
+reportStartup("read-capture");
+
 const capture = await readTargetedBuild(buildDirectory);
+
+reportStartup("verify-capture");
 
 assert.ok("deployment" in capture, "Expected a V4 deployment capture");
 assert.equal(capture.version, 4);
@@ -73,6 +94,8 @@ for (const files of [capture.inventory.files, capture.inventory.publicFiles]) {
 
 let resource;
 
+reportStartup("create-host");
+
 try {
   resource = await createTargetedHost(capture);
 } catch (error) {
@@ -102,6 +125,8 @@ try {
 
 const failures = [];
 let listener;
+
+reportStartup("bind-listener");
 
 try {
   assert.equal(resource.kind, "server");

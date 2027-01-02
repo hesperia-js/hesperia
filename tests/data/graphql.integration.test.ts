@@ -24,10 +24,17 @@ import { ApolloClient, InMemoryCache } from "@apollo/client";
 import { DocumentTransform } from "@apollo/client/utilities";
 import {
   createFragmentRegistry,
+  type DiffIncrementalInfo,
   type IgnoreModifier,
   type TypePolicies,
 } from "@apollo/client/cache";
-import type { ApolloCache, Cache, OperationVariables, TypedDocumentNode } from "@apollo/client";
+import type {
+  ApolloCache,
+  Cache,
+  ObservableQuery,
+  OperationVariables,
+  TypedDocumentNode,
+} from "@apollo/client";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { GraphQLError, parse } from "graphql";
 import { Window } from "happy-dom";
@@ -45,6 +52,7 @@ import {
   enrollGraphQLNativeOptimismQuery,
 } from "../../packages/graphql/src/index.ts";
 import type { GraphQLResult, GraphQLResultError } from "../../packages/graphql/src/index.ts";
+import { replayDirectResult } from "../../packages/graphql/src/confirmed-fields.ts";
 import { withAeolia } from "hesperia/aeolia";
 import type { ImportedApi } from "hesperia/aeolia";
 import {
@@ -6306,23 +6314,60 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
     );
 });
 
-const bounded = async <T>(work: Promise<T>): Promise<T> => {
+const bounded = async <T>(work: Promise<T>, step = "confirmation control"): Promise<T> => {
   let timeout: ReturnType<typeof setTimeout> | undefined;
 
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timeout = setTimeout(
-          () => reject(new Error("The confirmation control did not settle")),
-          5_000,
-        );
+        timeout = setTimeout(() => reject(new Error(`The ${step} did not settle`)), 5_000);
       }),
     ]);
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
 };
+
+test("confirmed prediction replay reuses only the current envelope with no remaining field change", () => {
+  type Envelope = {
+    readonly data: { readonly state: { shade: string; revision: number } };
+    readonly extensions?: { readonly source: string };
+  };
+  const current: Envelope = {
+    data: Object.freeze({ state: Object.freeze({ shade: "red", revision: 102 }) }),
+  };
+  const coverage = { fields: new Map(), paths: [["data", "state", "shade"]] };
+  const predict = (base: Envelope, revision = base.data.state.revision): Envelope => ({
+    ...base,
+    data: { ...base.data, state: { shade: "blue", revision } },
+  });
+
+  expect(replayDirectResult(current, predict(current), coverage)).toBe(current);
+
+  const sameShade = { ...current, data: { ...current.data, state: { ...current.data.state } } };
+
+  expect(replayDirectResult(current, sameShade, coverage)).toBe(current);
+
+  const later = {
+    data: Object.freeze({ state: Object.freeze({ ...current.data.state }) }),
+  };
+
+  expect(replayDirectResult(later, predict(later), coverage)).toBe(later);
+  expect(later).not.toBe(current);
+
+  const remaining = replayDirectResult(current, predict(current, 103), coverage);
+
+  expect(remaining).not.toBe(current);
+  expect(remaining.data.state).toStrictEqual({ shade: "red", revision: 103 });
+
+  const withMetadata = { ...predict(current), extensions: { source: "predictor" } };
+
+  expect(replayDirectResult(current, withMetadata, coverage)).toStrictEqual({
+    ...current,
+    extensions: withMetadata.extensions,
+  });
+});
 
 test.each([
   "supplied",
@@ -6340,8 +6385,14 @@ test.each([
   "independent validation owner retirement",
   "independent validation edit old resolves",
   "independent validation edit old rejects",
+  "independent validation edit later Watch old rejects",
+  "independent validation edit after carrier retirement earlier Watch old rejects",
+  "independent validation edit after carrier retirement later Watch old rejects",
   "independent validation edit ready then old resolves",
   "independent validation edit ready then old rejects",
+  "independent validation edit reentrant old rejects",
+  "independent validation edit Store old rejects",
+  "independent validation edit cached Watch old rejects",
   "superseded validation",
   "rejected validation",
   "equivalent",
@@ -6414,6 +6465,8 @@ test.each([
       { otherRevision: number },
       EmptyVariables
     >;
+    const inlineWatch = mode === "independent validation edit reentrant old rejects";
+    const subscriberEdit = mode === "independent validation edit Store old rejects";
     const cache = new GraphQLNativeOptimismCache(
       custom
         ? {
@@ -6437,7 +6490,7 @@ test.each([
               },
             },
           }
-        : mode === "uncached unrelated edit" || mode === "uncached intervening edit"
+        : inlineWatch || mode === "uncached unrelated edit" || mode === "uncached intervening edit"
           ? { resultCaching: false }
           : undefined,
     );
@@ -6448,13 +6501,36 @@ test.each([
       mode === "modified entity" ||
       unrelatedEdit;
     const http = new HttpLink({ uri: fixture.graphqlUrl });
-    const replies: ApolloLink.Result[] = [];
-    const capture = new ApolloLink((operation, forward) =>
-      forward(operation).pipe(tap((result) => replies.push(result))),
-    );
+    const requests: {
+      name: string | undefined;
+      gateId: unknown;
+      replies: ApolloLink.Result[];
+    }[] = [];
+    const capture = new ApolloLink((operation, forward) => {
+      const replies: ApolloLink.Result[] = [];
+
+      requests.push({ name: operation.operationName, gateId: operation.variables.gateId, replies });
+      return forward(operation).pipe(tap((result) => replies.push(result)));
+    });
+    const replyFor = (gateId: string, occurrence: 1 | 2) => {
+      // Request order within this gate survives independent seed deliveries.
+      const matching = requests.filter(
+        (request) => request.name === "CurrentColor" && request.gateId === gateId,
+      );
+      const request = matching[occurrence - 1];
+
+      if (!request) throw new Error(`Missing CurrentColor ${gateId} request ${occurrence}`);
+      expect(request.replies).toHaveLength(1);
+
+      return request.replies[0];
+    };
+
+    // The retiring writer refreshes its own Graph. Only Apollo's normalized
+    // network write can carry that result to the surviving peer's Graph.
+    const refreshCache = edit || mode === "independent validation owner retirement";
     const client = createGraphQLClient({
-      link: edit ? ApolloLink.from([capture, http]) : http,
-      nativeCache: edit ? { cache, fetchPolicy: "network-only" } : { cache },
+      link: refreshCache ? ApolloLink.from([capture, http]) : http,
+      nativeCache: refreshCache ? { cache, fetchPolicy: "network-only" } : { cache },
     });
     const responses: unknown[] = [];
     const transforms: string[] = [];
@@ -6489,8 +6565,13 @@ test.each([
     const variables = { gateId: "refresh-" + mode };
     const secondVariables = { gateId: variables.gateId + "-second" };
     let onCache: (() => void) | undefined;
+    const laterWatchEdit = mode.includes("later Watch");
+    const afterCarrierRetirement = mode.startsWith(
+      "independent validation edit after carrier retirement",
+    );
 
-    if (edit) {
+    // This mode uses the application Watch installed after the provider below.
+    if (edit && !laterWatchEdit) {
       subscriptions.push(
         cache.watch<Read, typeof variables>({
           query,
@@ -6565,11 +6646,13 @@ test.each([
     const independent = mode.startsWith("independent validation");
     const retiring = mode === "independent validation owner retirement";
     const independentEdit = mode.startsWith("independent validation edit");
+    const reentrantEdit = inlineWatch || subscriberEdit;
     const held = mode === "held validation" || superseded || independent;
     const checked = held || rejected;
     const issues = [{ message: "Rejected the predicted revision" }];
     const displayed: (Read["state"] | undefined)[] = [];
-    let resumed = 0;
+    let firstResumed = 0;
+    let secondResumed = 0;
     let delayed = 0;
     const started = Promise.withResolvers<Read["state"]>();
     const release = Promise.withResolvers<void>();
@@ -6594,12 +6677,17 @@ test.each([
     let firstRenders = 0;
     let secondPublications = 0;
     let rawPublications = 0;
+
+    type EditResult = { value: GraphQLResult<Read> };
+
     const makeEditChecks = () => ({
       oldStarted: Promise.withResolvers<void>(),
       oldRelease: Promise.withResolvers<void>(),
       newStarted: Promise.withResolvers<void>(),
       newRelease: Promise.withResolvers<void>(),
-      original: undefined as Promise<{ value: GraphQLResult<Read> }> | undefined,
+      newCalls: 0,
+      firstNewCheck: undefined as { input: GraphQLResult<Read>; origin: Error } | undefined,
+      outcomes: [] as Promise<[PromiseSettledResult<EditResult>]>[],
     });
     const firstChecks = makeEditChecks();
     const secondChecks = makeEditChecks();
@@ -6613,6 +6701,23 @@ test.each([
       if (!independentEdit || (revision !== 2 && revision !== 102)) return undefined;
 
       if (revision === 102) {
+        if (afterCarrierRetirement) {
+          const first = checks.firstNewCheck;
+
+          checks.firstNewCheck ??= { input: value, origin: new Error("First 102 validation") };
+          expect(
+            ++checks.newCalls,
+            first
+              ? "Duplicate 102 validation. Same input: " +
+                  Object.is(first.input, value) +
+                  ", same data: " +
+                  Object.is(first.input.data, value.data) +
+                  "\n" +
+                  first.origin.stack
+              : undefined,
+          ).toBe(1);
+        }
+
         checks.newStarted.resolve();
         return checks.newRelease.promise.then(() => ({ value }));
       }
@@ -6622,8 +6727,8 @@ test.each([
         return { value };
       });
 
-      checks.original ??= original;
-      void original.catch(() => undefined);
+      // Retain the receipt at creation so early cleanup also owns every rejection.
+      checks.outcomes.push(Promise.allSettled([original]));
       checks.oldStarted.resolve();
       return original;
     };
@@ -6646,7 +6751,7 @@ test.each([
           started.resolve(item);
 
           const original = release.promise.then(() => {
-            resumed++;
+            firstResumed++;
             return { value };
           });
 
@@ -6677,12 +6782,19 @@ test.each([
           ? { ...current.state, shade: "blue", ...(partial ? { revision: -2 } : {}) }
           : { ...current.state, revision: -1 },
     });
+    const replaysAt102: { base: GraphQLResult<Read>; predicted: GraphQLResult<Read> }[] = [];
     const rawOptimistic = (
       current: GraphQLResult<Read> | undefined,
       change: Input,
     ): GraphQLResult<Read> => {
       if (!current?.data) throw new Error("The prediction needs the committed Query");
-      return { ...current, data: predict(current.data, change) };
+      const predicted = { ...current, data: predict(current.data, change) };
+
+      if (afterCarrierRetirement && change.id === input.id && current.data.state.revision === 102) {
+        replaysAt102.push({ base: current, predicted });
+      }
+
+      return predicted;
     };
     const source = client.mutation({
       name: "graphql.normalized.confirm",
@@ -6700,6 +6812,10 @@ test.each([
     const complete = Promise.withResolvers<void>();
     let selectedWatch: object | undefined;
     let observeFirstCallback: ((source: string) => void) | undefined;
+
+    type SelectedState = NonNullable<ObservableQuery.Result<Read>["data"]>["state"] | undefined;
+
+    let recordSelected: ((state: SelectedState) => void) | undefined;
     let observeEditCallback: ((source: string) => void) | undefined;
     let confirmations = 0;
     let sampleConfirmation: (() => void) | undefined;
@@ -6788,7 +6904,10 @@ test.each([
 
                       delayed++;
                       secondStarted.resolve();
-                      return secondRelease.promise.then(() => (retiring ? { value } : { issues }));
+                      return secondRelease.promise.then(() => {
+                        secondResumed++;
+                        return retiring ? { value } : { issues };
+                      });
                     },
                   },
                 },
@@ -6858,6 +6977,20 @@ test.each([
     const siblingAbort = new AbortController();
     let sibling: typeof operation;
 
+    // Attach both reactions before releasing the refresh, even if a later probe fails.
+    const retainReadiness = () => Promise.allSettled([view.ready]);
+    let editReady: ReturnType<typeof retainReadiness> | undefined;
+
+    const readEditReady = async () => {
+      if (!editReady) throw new Error("Expected the pending Query readiness");
+      const [outcome] = await bounded(editReady);
+
+      editReady = undefined;
+      if (outcome.status === "rejected") throw outcome.reason;
+
+      return outcome.value;
+    };
+
     try {
       await waitForGate(fixture, variables.gateId, "started");
       await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
@@ -6883,12 +7016,13 @@ test.each([
 
       const raw = view.source;
       const seed = raw?.value.get()?.data;
+      const secondSource = secondView?.source;
 
       if (!raw || !seed) throw new Error("Missing normalized Query seed");
 
       if (independent) {
-        if (!secondView?.source) throw new Error("Missing the second raw Query Store");
-        expect(secondView.source).not.toBe(raw);
+        if (!secondSource) throw new Error("Missing the second raw Query Store");
+        expect(secondSource).not.toBe(raw);
       }
 
       expect(seed.state).toStrictEqual({
@@ -6912,6 +7046,167 @@ test.each([
       } else cache.writeQuery({ query, variables, data: seed });
 
       if (secondSeed) cache.writeQuery({ query, variables: secondVariables, data: secondSeed });
+
+      if (mode === "independent validation edit cached Watch old rejects") {
+        if (!secondSource || !secondView || !secondSeed) throw new Error("Missing the cache peer");
+
+        const peers = [
+          { name: "first owner", checked: view, source: raw, checks: firstChecks },
+          { name: "second owner", checked: secondView, source: secondSource, checks: secondChecks },
+        ];
+        const assertPeerPending = (revision: 2 | 102) => {
+          for (const { name, checked, source, checks } of peers) {
+            expect(source.value.get()?.data?.state.revision, name).toBe(revision);
+
+            const before = checks.outcomes.length;
+            const boundary = `${name} at revision ${revision}`;
+
+            expect(checked.value(), boundary).toBeUndefined();
+            expect(checked.status(), boundary).toBe("validating");
+            expect(checked.error(), boundary).toBeUndefined();
+
+            if (revision === 2)
+              expect(
+                checks.outcomes.length,
+                `${boundary}, ${before} checks before reading`,
+              ).toBeGreaterThan(0);
+          }
+        };
+
+        // Drive the outer write directly so its caller can compare the thrown
+        // object with the inner failure before a transport can translate it.
+        const probe = (target: InMemoryCache) => {
+          const stops: (() => void)[] = [];
+          const trace: number[] = [];
+          const write = (revision: number) =>
+            target.writeQuery({
+              query,
+              variables,
+              data: { ...seed, state: { ...seed.state, revision } },
+            });
+          const current = (optimistic: boolean) =>
+            target.readQuery({ query, variables, optimistic })?.state.revision;
+          let entered = false;
+          let returned = false;
+          let recovering = false;
+          let inner: unknown;
+          let outer: unknown;
+          const inline = () => {
+            const revision = current(false);
+
+            if (revision === undefined) throw new Error("Missing the normalized Watch selection");
+            trace.push(revision);
+
+            if (entered || revision !== 2) {
+              if (target === cache && recovering && revision === 102) assertPeerPending(102);
+              return;
+            }
+
+            entered = true;
+
+            if (target === cache) assertPeerPending(2);
+
+            try {
+              write(102);
+              returned = true;
+            } catch (cause) {
+              inner = cause;
+              throw cause;
+            }
+          };
+
+          if (target === cache) onCache = inline;
+          else {
+            // Match the earlier optimistic application Watch and the two
+            // normalized selections with independent gate variables.
+            stops.push(target.watch({ query, variables, optimistic: true, callback: inline }));
+            target.writeQuery({ query, variables, data: seed });
+            target.writeQuery({ query, variables: secondVariables, data: secondSeed });
+
+            for (const input of [variables, secondVariables])
+              stops.push(
+                target.watch({
+                  query,
+                  variables: input,
+                  optimistic: false,
+                  immediate: true,
+                  callback: (diff) => {
+                    if (!diff.complete) throw new Error("Missing the Apollo reference selection");
+                  },
+                }),
+              );
+
+            trace.length = 0;
+          }
+
+          try {
+            try {
+              write(2);
+            } catch (cause) {
+              outer = cause;
+            }
+
+            expect(entered).toBe(true);
+            expect(returned).toBe(false);
+            expect(inner).toBeInstanceOf(Error);
+            expect(outer).toBe(inner);
+            // Installation precedes the failed recursive Watch delivery.
+            expect(current(false)).toBe(102);
+            expect(current(true)).toBe(102);
+            const peer = target.readQuery({ query, variables: secondVariables });
+
+            expect(peer?.state.revision).toBe(102);
+
+            recovering = true;
+
+            for (const revision of [104, 102]) {
+              write(revision);
+              expect(current(false)).toBe(revision);
+              expect(current(true)).toBe(revision);
+            }
+
+            expect(trace).toStrictEqual([2, 104, 102]);
+            return trace;
+          } finally {
+            onCache = undefined;
+            for (const stop of stops) stop();
+          }
+        };
+        const native = probe(new InMemoryCache());
+
+        expect(probe(cache)).toStrictEqual(native);
+        const latest = { ...seed.state, revision: 102 };
+
+        await bounded(Promise.all(peers.map(({ checks }) => checks.newStarted.promise)));
+
+        for (const { name, checks } of peers) {
+          expect(checks.outcomes.length, `${name} after recovery`).toBeGreaterThan(0);
+          checks.oldRelease.resolve();
+        }
+
+        for (const { name, checks } of peers) {
+          for (const [outcome] of await bounded(Promise.all(checks.outcomes))) {
+            expect(outcome.status, name).toBe("rejected");
+            if (outcome.status === "rejected") expect(outcome.reason, name).toBe(oldFailure);
+          }
+        }
+
+        assertPeerPending(102);
+
+        for (const { checks } of peers) checks.newRelease.resolve();
+
+        for (const { name, checked } of peers) {
+          expect((await bounded(checked.ready))?.data?.state, name).toStrictEqual(latest);
+          expect(checked.value()?.data?.state, name).toStrictEqual(latest);
+          expect(checked.status(), name).toBe("ready");
+          expect(checked.error(), name).toBeUndefined();
+        }
+
+        expect(raw.value.get()?.data?.state).toStrictEqual(latest);
+        expect(secondSource.value.get()?.data?.state).toStrictEqual(latest);
+        expect(requests).toHaveLength(2);
+        return;
+      }
 
       const entity = cache.identify(seed.state);
 
@@ -6962,6 +7257,7 @@ test.each([
         const subscription = watching.subscribe({
           next(result) {
             observeFirstCallback?.("watchQuery");
+            recordSelected?.(result.data?.state);
             if (result.data?.state?.shade === "red") ready.resolve();
           },
           error: ready.reject,
@@ -7071,6 +7367,8 @@ test.each([
 
         let firstCallback: unknown;
         const firstCallbackSources = new Set<string>();
+        const delivery = Promise.withResolvers<void>();
+        const receivedStates: SelectedState[] = [];
         const captureFirst = () => {
           if (firstCallback !== undefined) return;
           firstCallback = {
@@ -7092,6 +7390,10 @@ test.each([
             if (!armed) return;
             firstCallbackSources.add(source);
             captureFirst();
+          };
+          recordSelected = (state) => {
+            receivedStates.push(state && { ...state });
+            if (state?.shade === "red" && state.revision === -1) delivery.resolve();
           };
           subscriptions.push(
             retainFirst(
@@ -7160,7 +7462,7 @@ test.each([
           expect(view.value()).toBeUndefined();
           expect(displayed[0]).toStrictEqual(both);
           expect(displayed.at(-1)).toBeUndefined();
-          expect(resumed).toBe(0);
+          expect(firstResumed + secondResumed).toBe(0);
 
           if (!superseded && !independent) release.resolve();
         } else if (rejected) {
@@ -7196,23 +7498,14 @@ test.each([
         }
 
         if (independent) {
-          if (!secondView?.source) throw new Error("Missing the second checked consumer");
-          const peerStore = secondView.source;
+          if (!secondView || !secondSource) throw new Error("Missing the second checked consumer");
+
+          const peerStore = secondSource;
 
           // Report a missing raw prediction before waiting for the schema it should start.
           expect(peerStore.value.get()?.data?.state).toStrictEqual(remaining);
           await bounded(secondStarted.promise);
           expect(delayed).toBe(2);
-          expect([...firstCallbackSources].sort()).toStrictEqual(
-            [
-              "cache",
-              "raw",
-              "watchQuery",
-              "onQueryUpdated",
-              "mounted-first",
-              "mounted-second",
-            ].sort(),
-          );
           expect(firstCallback).toStrictEqual({
             cache: remaining,
             raw: remaining,
@@ -7222,6 +7515,23 @@ test.each([
             second: undefined,
             secondStatus: "validating",
           });
+          const synchronous = ["cache", "raw", "onQueryUpdated", "mounted-first", "mounted-second"];
+
+          // Apollo may schedule the selected ObservableQuery after the two validators start.
+          const immediate = [...firstCallbackSources].filter((source) => source !== "watchQuery");
+
+          expect(immediate.sort()).toStrictEqual(synchronous.sort());
+          await bounded(delivery.promise, `${mode}: watchQuery red/-1`);
+          recordSelected = undefined;
+
+          for (const state of receivedStates) expect(state).toStrictEqual(remaining);
+          expect([...firstCallbackSources].sort()).toStrictEqual(
+            [...synchronous, "watchQuery"].sort(),
+          );
+          expect(delayed).toBe(2);
+          expect(done).toBe(false);
+          expect(view.status()).toBe("validating");
+          expect(secondView.status()).toBe("validating");
           expect(view.value()).toBeUndefined();
           expect(secondView.value()).toBeUndefined();
           expect(currentCommit(peerStore).data?.state).toStrictEqual(seed.state);
@@ -7269,7 +7579,10 @@ test.each([
 
             // Disposal revokes this Owner. Its join need not wait for the
             // shared provider or for the other Owner to finish.
+            expect(view.source).toBe(raw);
+            expect(secondView.source).toBe(peerStore);
             for (const stop of firstStops) stop();
+
             const childRetirement = Promise.allSettled([owner.dispose()]);
             const rendersAtClose = firstRenders;
 
@@ -7278,6 +7591,8 @@ test.each([
             expect(secondView.status()).toBe("validating");
             secondRelease.resolve();
             await bounded(observed(secondView.status, (status) => status === "ready"));
+            expect(firstResumed).toBe(0);
+            expect(secondResumed).toBe(1);
             expect(secondView.value()?.data?.state).toStrictEqual(remaining);
             expect(display()).toStrictEqual(remaining);
             expect(raw.value.get()?.data?.state).toStrictEqual(remaining);
@@ -7291,7 +7606,7 @@ test.each([
             expect(firstRenders).toBe(rendersAtClose);
             expect(peerStore.value.get()?.data?.state).toStrictEqual(remaining);
             expect(currentCommit(peerStore).data?.state).toStrictEqual(seed.state);
-            expect(resumed).toBe(1);
+            expect(firstResumed).toBe(1);
             expect({ firstPublications, secondPublications, rawPublications }).toStrictEqual(
               before,
             );
@@ -7340,12 +7655,17 @@ test.each([
             expect(failed.value()).toBeUndefined();
             expect(failed.error()).toMatchObject({ name: "OperationValidationError", issues });
             expect(successful.value()?.data?.state).toStrictEqual(remaining);
+            expect(firstResumed).toBe(1);
+            expect(secondResumed).toBe(1);
           }
         }
 
         const liveView = retiring && secondView ? secondView : view;
+        const liveStore = retiring ? secondSource : raw;
 
-        expect(committedState()).toStrictEqual(seed.state);
+        if (!liveStore) throw new Error("Missing the surviving Query Store");
+        expect(liveView.source).toBe(liveStore);
+        expect(currentCommit(liveStore).data?.state).toStrictEqual(seed.state);
         expect(committed).not.toContain("blue");
         expect((await bounded(liveView.ready))?.data?.state).toStrictEqual(seed.state);
 
@@ -7354,7 +7674,7 @@ test.each([
           expect(liveView.value()?.data?.state).toStrictEqual(remaining);
         else expect(liveView.status()).toBe("failed");
 
-        expect(raw.value.get()?.data?.state).toStrictEqual(remaining);
+        expect(liveStore.value.get()?.data?.state).toStrictEqual(remaining);
         expect(done).toBe(false);
         expect(
           (await readFixtureState(fixture)).gates.find((gate) => gate.id === siblingInput.id),
@@ -7369,7 +7689,7 @@ test.each([
         expect(siblingRetirement.status).toBe("fulfilled");
         await waitForGate(fixture, siblingInput.id, "aborted");
         expect(display()).toStrictEqual(first);
-        expect(committedState()).toStrictEqual(seed.state);
+        expect(currentCommit(liveStore).data?.state).toStrictEqual(seed.state);
 
         if (secondView?.source) {
           expect(secondView.source.value.get()?.data?.state).toStrictEqual(first);
@@ -7377,7 +7697,7 @@ test.each([
         }
 
         expect((await bounded(liveView.ready))?.data?.state).toStrictEqual(seed.state);
-        expect(raw.value.get()?.data?.state).toStrictEqual(first);
+        expect(liveStore.value.get()?.data?.state).toStrictEqual(first);
 
         if (!independent || liveView.status() === "ready")
           expect(liveView.value()?.data?.state).toStrictEqual(first);
@@ -7386,7 +7706,7 @@ test.each([
         expect(done).toBe(false);
 
         if (superseded) {
-          expect(resumed).toBe(0);
+          expect(firstResumed).toBe(0);
           release.resolve();
         }
 
@@ -7457,72 +7777,167 @@ test.each([
 
         complete.resolve();
         await waitForGate(fixture, variables.gateId, "started", 2);
-        const ready = edit ? view.ready : undefined;
+        if (edit) editReady = retainReadiness();
+
+        let firstPublication: unknown;
+        let firstEditEnvelope: GraphQLResult<Read> | undefined;
+        const boundaries = subscriberEdit ? ["raw-first", "raw-second"] : ["cache"];
+        const beforeNested: { source: string }[] = [];
+        const afterNested: { source: string }[] = [];
+        const heldAtEdit: number[] = [];
+        let watchReturned = false;
+        let nested = false;
+
+        if (independentEdit) {
+          if (!secondView || !secondSource) throw new Error("Missing the refresh peer");
+
+          // Capture live state inside each callback. Apollo owns the diff payload
+          // when a nested update has already replaced the outer selection.
+          const snapshot = (source: string) => ({
+            source,
+            cache: display(),
+            base: cache.readQuery({ query, variables, optimistic: false })?.state,
+            raw: raw.value.get()?.data?.state,
+            secondRaw: secondSource.value.get()?.data?.state,
+            first: view.value()?.data?.state,
+            firstStatus: view.status(),
+            second: secondView.value()?.data?.state,
+            secondStatus: secondView.status(),
+          });
+
+          observeEditCallback = (source) => {
+            if (!reentrantEdit) {
+              if (!firstPublication) {
+                firstPublication = snapshot(source);
+                firstEditEnvelope = raw.value.peek();
+              }
+
+              return;
+            }
+
+            if (nested) {
+              afterNested.push(snapshot(source));
+              return;
+            }
+
+            beforeNested.push(snapshot(source));
+
+            if (!boundaries.includes(source)) return;
+
+            // An uncached Watch can reenter Apollo inline. With caching enabled,
+            // the Store subscriber edits as the enclosing signal batch drains.
+            nested = true;
+            expect(watchReturned).toBe(subscriberEdit);
+            heldAtEdit.push(firstChecks.outcomes.length, secondChecks.outcomes.length);
+
+            const prior = cache.readQuery({ query, variables, optimistic: false });
+
+            if (!prior) throw new Error("Missing the Apollo base inside the refresh callback");
+
+            cache.writeQuery({
+              query,
+              variables,
+              data: { ...prior, state: { ...prior.state, revision: 102 } },
+            });
+
+            afterNested.push(snapshot("returned"));
+          };
+          onCache = () => {
+            observeEditCallback?.("cache");
+            watchReturned = true;
+          };
+        }
 
         await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
 
         if (independentEdit) {
-          if (!secondView) throw new Error("Missing the second checked consumer");
+          if (!secondView || !secondSeed) throw new Error("Missing the second checked consumer");
+
+          if (afterCarrierRetirement) {
+            for (const outcome of await bounded(settled, "mutation retirement before edit"))
+              if (outcome.status === "rejected") throw outcome.reason;
+          }
+
           await bounded(
             Promise.all([firstChecks.oldStarted.promise, secondChecks.oldStarted.promise]),
           );
           const refreshed = { ...seed.state, revision: 2 };
           const latest = { ...seed.state, revision: 102 };
-          const originals = [firstChecks.original, secondChecks.original];
 
-          if (!originals[0] || !originals[1]) throw new Error("Missing the original validations");
-          expect(replies[1]).toMatchObject({ data: { state: refreshed } });
-          expect(display()).toStrictEqual(refreshed);
-          expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
+          expect(firstChecks.outcomes.length).toBeGreaterThan(0);
+          expect(secondChecks.outcomes.length).toBeGreaterThan(0);
+          expect(requests).toHaveLength(3);
+          expect(replyFor(variables.gateId, 1)).toMatchObject({ data: seed });
+          expect(replyFor(secondVariables.gateId, 1)).toMatchObject({ data: secondSeed });
+          expect(replyFor(variables.gateId, 2)).toMatchObject({ data: { state: refreshed } });
+
+          const assertPublication = (sample: unknown, state: Read["state"]) => {
+            expect(sample).toStrictEqual({
+              source: expect.any(String),
+              cache: state,
+              base: state,
+              raw: state,
+              secondRaw: state,
+              first: undefined,
+              firstStatus: "validating",
+              second: undefined,
+              secondStatus: "validating",
+            });
+          };
 
           const secondRaw = secondView.source;
 
           if (!secondRaw || secondRaw === raw) throw new Error("Expected distinct raw Stores");
-          expect(secondRaw.value.get()?.data?.state).toStrictEqual(refreshed);
 
-          for (const checkedView of [view, secondView]) {
-            expect(checkedView.status()).toBe("validating");
-            expect(checkedView.value()).toBeUndefined();
-          }
+          if (reentrantEdit) {
+            const triggers = beforeNested.filter(({ source }) => boundaries.includes(source));
 
-          const current = cache.readQuery({ query, variables, optimistic: false });
+            expect(triggers).toHaveLength(1);
+            expect(triggers[0]).toBe(beforeNested.at(-1));
+            expect(beforeNested[0]?.source).toBe("cache");
+            if (subscriberEdit) expect(triggers[0]?.source).toMatch(/^raw-/);
+            expect(heldAtEdit[0]).toBeGreaterThan(0);
+            expect(heldAtEdit[1]).toBeGreaterThan(0);
 
-          if (!current) throw new Error("Missing the refreshed Apollo base");
-          let firstEditCallback: unknown;
+            for (const sample of beforeNested) assertPublication(sample, refreshed);
 
-          observeEditCallback = (source) => {
-            firstEditCallback ??= {
-              source,
-              cache: display(),
-              base: cache.readQuery({ query, variables, optimistic: false })?.state,
-              raw: raw.value.get()?.data?.state,
-              secondRaw: secondRaw.value.get()?.data?.state,
-              first: view.value()?.data?.state,
-              firstStatus: view.status(),
-              second: secondView.value()?.data?.state,
-              secondStatus: secondView.status(),
-            };
-          };
-          onCache = () => observeEditCallback?.("cache");
+            const sources = afterNested.map(({ source }) => source);
 
-          try {
-            cache.writeQuery({ query, variables, data: { ...current, state: latest } });
-          } finally {
+            expect(sources).toContain("returned");
+            expect(sources.some((source) => source.startsWith("raw-"))).toBe(true);
+
+            for (const sample of afterNested) assertPublication(sample, latest);
+
             observeEditCallback = undefined;
             onCache = undefined;
+          } else {
+            assertPublication(firstPublication, refreshed);
+            expect(display()).toStrictEqual(refreshed);
+            expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
+            expect(secondRaw.value.get()?.data?.state).toStrictEqual(refreshed);
+
+            for (const checkedView of [view, secondView]) {
+              expect(checkedView.status()).toBe("validating");
+              expect(checkedView.value()).toBeUndefined();
+            }
+
+            const current = cache.readQuery({ query, variables, optimistic: false });
+
+            if (!current) throw new Error("Missing the refreshed Apollo base");
+
+            firstPublication = undefined;
+
+            try {
+              cache.writeQuery({ query, variables, data: { ...current, state: latest } });
+            } finally {
+              observeEditCallback = undefined;
+              onCache = undefined;
+            }
+
+            assertPublication(firstPublication, latest);
+            if (laterWatchEdit) expect(firstPublication).toMatchObject({ source: "cache" });
           }
 
-          expect(firstEditCallback).toStrictEqual({
-            source: expect.any(String),
-            cache: latest,
-            base: latest,
-            raw: latest,
-            secondRaw: latest,
-            first: undefined,
-            firstStatus: "validating",
-            second: undefined,
-            secondStatus: "validating",
-          });
           await bounded(
             Promise.all([firstChecks.newStarted.promise, secondChecks.newStarted.promise]),
           );
@@ -7537,6 +7952,26 @@ test.each([
               expect(checkedView.error()).toBeUndefined();
             }
           };
+
+          if (afterCarrierRetirement) {
+            const committed = currentCommit();
+            const peerCommit = currentCommit(secondRaw);
+
+            expect(
+              replaysAt102.some(
+                ({ base, predicted }) =>
+                  base === committed &&
+                  predicted.data !== committed.data &&
+                  predicted.data?.state.shade === "blue" &&
+                  predicted.data.state.revision === 102,
+              ),
+            ).toBe(true);
+            expect(firstEditEnvelope).toBe(committed);
+            expect(raw.value.peek()).toBe(committed);
+            expect(firstChecks.firstNewCheck?.input).toBe(committed);
+            expect(firstChecks.firstNewCheck?.input.data).toBe(committed.data);
+            expect(secondChecks.firstNewCheck?.input).toBe(peerCommit);
+          }
 
           assertLatestPending();
           const oldAfterReady = mode.includes("ready then old");
@@ -7556,12 +7991,12 @@ test.each([
 
           if (oldAfterReady) await finishNew();
           const publications = { firstPublications, secondPublications, rawPublications };
-          const oldOutcomes = Promise.allSettled([originals[0], originals[1]]);
+          const oldOutcomes = Promise.all([...firstChecks.outcomes, ...secondChecks.outcomes]);
 
           firstChecks.oldRelease.resolve();
           secondChecks.oldRelease.resolve();
 
-          for (const outcome of await bounded(oldOutcomes)) {
+          for (const [outcome] of await bounded(oldOutcomes)) {
             if (mode.endsWith("rejects")) {
               expect(outcome.status).toBe("rejected");
               if (outcome.status === "rejected") expect(outcome.reason).toBe(oldFailure);
@@ -7597,6 +8032,21 @@ test.each([
           for (const outcome of await bounded(settled))
             if (outcome.status === "rejected") throw outcome.reason;
 
+          expect((await readEditReady())?.data?.state).toStrictEqual(latest);
+          expect(currentCommit().data?.state).toStrictEqual(latest);
+          expect(currentCommit(secondRaw).data?.state).toStrictEqual(latest);
+
+          if (afterCarrierRetirement)
+            expect([firstChecks.newCalls, secondChecks.newCalls]).toStrictEqual([1, 1]);
+
+          if (reentrantEdit) {
+            expect(requests).toHaveLength(3);
+            expect(replyFor(variables.gateId, 2)).toMatchObject({
+              data: { state: refreshed },
+              extensions: { fixture: { instanceId: fixture.instanceId } },
+            });
+          }
+
           expect((await readFixtureState(fixture)).revision).toBe(2);
           return;
         }
@@ -7606,7 +8056,8 @@ test.each([
 
         expect(done).toBe(true);
         expect(confirmations).toBe(1);
-        expect(view.source).toBe(raw);
+
+        expect(liveView.source).toBe(liveStore);
         expect(display()).toStrictEqual(
           cache.readQuery({ query, variables, optimistic: false })?.state,
         );
@@ -7621,8 +8072,9 @@ test.each([
           const latest = { ...refreshed, revision };
 
           expect(server.revision).toBe(2);
-          expect(replies).toHaveLength(2);
-          expect(replies[1]).toMatchObject({
+          expect(requests).toHaveLength(2);
+          expect(replyFor(variables.gateId, 1)).toMatchObject({ data: seed });
+          expect(replyFor(variables.gateId, 2)).toMatchObject({
             data: { state: refreshed },
             extensions: { fixture: { instanceId: fixture.instanceId } },
           });
@@ -7639,9 +8091,7 @@ test.each([
           for (const { revisions } of after)
             expect(revisions).toStrictEqual([revision, revision, revision]);
 
-          if (!ready) throw new Error("Expected the pending Query readiness");
-
-          expect((await bounded(ready))?.data?.state).toStrictEqual(latest);
+          expect((await readEditReady())?.data?.state).toStrictEqual(latest);
           expect(display()).toStrictEqual(latest);
           expect(committedState()).toStrictEqual(latest);
           expect(raw.value.get()?.data?.state).toStrictEqual(latest);
@@ -7657,20 +8107,35 @@ test.each([
           return;
         }
 
-        expect((await bounded(view.ready))?.data?.state).toStrictEqual(refreshed);
-        expect(committedState()).toStrictEqual(refreshed);
-        expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
-        expect(view.value()?.data?.state).toStrictEqual(refreshed);
+        if (retiring) {
+          expect(cache.readQuery({ query, variables, optimistic: false })?.state).toStrictEqual(
+            refreshed,
+          );
+          expect(currentCommit(liveStore).data?.state).toStrictEqual(refreshed);
+        }
+
+        expect((await bounded(liveView.ready))?.data?.state).toStrictEqual(refreshed);
+        expect(currentCommit(liveStore).data?.state).toStrictEqual(refreshed);
+        expect(liveStore.value.get()?.data?.state).toStrictEqual(refreshed);
+        expect(liveView.value()?.data?.state).toStrictEqual(refreshed);
 
         if (held) {
           expect(delayed).toBeGreaterThan(0);
-          expect(resumed).toBe(delayed);
+          expect(firstResumed + secondResumed).toBe(delayed);
         }
 
         if (superseded || rejected) expect(displayed).not.toContainEqual(remaining);
         else if (held && !retiring) expect(displayed).toContainEqual(remaining);
 
-        if (retiring) await bounded(mounted.application.dispose());
+        if (retiring) {
+          expect(requests).toHaveLength(3);
+          expect(replyFor(secondVariables.gateId, 1)).toMatchObject({ data: secondSeed });
+          expect(replyFor(variables.gateId, 2)).toMatchObject({ data: { state: refreshed } });
+          expect(display()).toStrictEqual(refreshed);
+
+          await bounded(mounted.application.dispose());
+        }
+
         return;
       }
 
@@ -7803,7 +8268,17 @@ test.each([
       }
 
       try {
-        await bounded(Promise.all([join, joinSibling]));
+        const [, , receipt] = await bounded(
+          Promise.all([
+            join,
+            joinSibling,
+            editReady,
+            ...firstChecks.outcomes,
+            ...secondChecks.outcomes,
+          ]),
+        );
+
+        if (receipt?.[0].status === "rejected") failures.push(receipt[0].reason);
       } catch (cause) {
         failures.push(cause);
       }
@@ -7873,6 +8348,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
   const confirming = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   let delayed = 0;
+  const validationInputs: Read["state"][] = [];
   const output: StandardSchemaV1<GraphQLResult<Read>, GraphQLResult<Read>> = {
     "~standard": {
       version: 1,
@@ -7880,6 +8356,8 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
       validate(input) {
         const value = input as GraphQLResult<Read>;
         const item = value.data?.state;
+
+        if (item) validationInputs.push(item);
 
         // Only the matched confirmation can combine the server color with
         // a local revision that was never written to Apollo.
@@ -7967,7 +8445,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
   const joins: Promise<unknown>[] = [];
 
   try {
-    const seed = (await bounded(original.ready))?.data;
+    const seed = (await bounded(original.ready, "reset: initial ready"))?.data;
     const raw = original.source;
 
     if (!seed || !raw) throw new Error("Expected the initial Query source");
@@ -8024,7 +8502,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     });
 
     subscriptions.push(() => subscription.unsubscribe());
-    await bounded(reading.promise);
+    await bounded(reading.promise, "reset: initial watchQuery");
     raw.update((current) => {
       if (!current?.data) throw new Error("Expected the original committed value");
       return {
@@ -8032,7 +8510,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
         data: { state: { ...current.data.state, shade: "orange", revision: -17 } },
       };
     });
-    expect((await bounded(original.ready))?.data?.state).toMatchObject({
+    expect((await bounded(original.ready, "reset: edited seed"))?.data?.state).toMatchObject({
       shade: "orange",
       revision: -17,
     });
@@ -8059,17 +8537,35 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     await controlRequest(fixture, "release?gate=" + oldInput.id, "POST");
     // HttpLink removes its abort listener at completion. The Apollo callback
     // still owns the mutation Promise when reset cancels the old signal.
-    const originalSignal = await bounded(received.promise);
+    const originalSignal = await bounded(received.promise, "reset: original signal");
     const response: Write["writeAtGate"] = {
       __typename: "MutationState",
       id: fixture.instanceId,
       paint: "red",
     };
 
-    await bounded(confirming.promise);
+    await bounded(confirming.promise, "reset: onQueryUpdated");
     expect(responses).toStrictEqual([{ writeAtGate: response }]);
     expect(originalSignal.aborted).toBe(false);
-    expect(await bounded(validating.promise)).toStrictEqual({ ...seed.state, revision: -17 });
+
+    try {
+      expect(await bounded(validating.promise, "reset: output validation")).toStrictEqual({
+        ...seed.state,
+        revision: -17,
+      });
+    } catch (cause) {
+      // A checked read could start validation. Inspect the raw Store only after the wait.
+      if (cause instanceof Error) {
+        Object.assign(cause, {
+          validationInputs,
+          committedState: committed(raw),
+          visibleState: raw.value.get()?.data?.state,
+        });
+      }
+
+      throw cause;
+    }
+
     expect(delayed).toBe(1);
     expect(returned).toBe(false);
     expect(committed(raw)).toStrictEqual({ ...seed.state, shade: "orange", revision: -17 });
@@ -8080,12 +8576,15 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     joins.push(Promise.allSettled([reset]));
     expect(originalSignal.aborted).toBe(true);
     finish.resolve();
-    await bounded(reset);
+    await bounded(reset, "reset: graph.reset");
     expect(graph.resetVersion.get()).toBeGreaterThan(epoch);
     expect(lifetime.isCurrent()).toBe(false);
     expect(() => oldRegistration.prepare(newInput)).toThrow("graph was reset");
 
-    const [actualBefore, sharedBefore, rawBefore, cleanupBefore] = await bounded(completed);
+    const [actualBefore, sharedBefore, rawBefore, cleanupBefore] = await bounded(
+      completed,
+      "reset: original outcomes",
+    );
 
     if (actualBefore.status === "rejected") throw actualBefore.reason;
     if (sharedBefore.status === "rejected") throw sharedBefore.reason;
@@ -8104,7 +8603,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
 
     const next = bindOwner(replacement, graph, contract).state(variables);
 
-    await bounded(next.ready);
+    await bounded(next.ready, "reset: successor ready");
     const current = next.source;
 
     if (!current) throw new Error("Expected a post-reset Query source");
@@ -8121,8 +8620,9 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
         () => next.value()?.data?.state.shade,
         (shade) => shade === "green",
       ),
+      "reset: successor green",
     );
-    expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
+    expect((await bounded(next.ready, "reset: successor base"))?.data?.state).toStrictEqual(base);
 
     const after = await enrollGraphQLNativeOptimismQuery(
       graph,
@@ -8175,7 +8675,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
       expect(cache.readQuery({ query, variables, optimistic: false })?.state).toStrictEqual(base);
       expect(current.value.get()?.data?.state).toStrictEqual(prediction);
       expect(next.value()?.data?.state).toStrictEqual(prediction);
-      expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
+      expect((await bounded(next.ready, "reset: predicted base"))?.data?.state).toStrictEqual(base);
     };
 
     // Disposing this root joins the old Watch's processed result. The
@@ -8186,12 +8686,12 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     });
 
     joins.push(Promise.allSettled([closing]));
-    await bounded(firstRoot.application.settled());
+    await bounded(firstRoot.application.settled(), "reset: first root settled");
     await assertSuccessor();
     expect(disposed).toBe(false);
     expect(returned).toBe(false);
     resume.resolve();
-    await bounded(closing);
+    await bounded(closing, "reset: first root disposal");
     expect(returned).toBe(true);
     expect(disposed).toBe(true);
     const status = await readFixtureState(fixture);
@@ -8208,7 +8708,10 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     for (const value of commits) expect(value).toStrictEqual(base);
 
     newAbort.abort(new DOMException("Discard only the successor", "AbortError"));
-    const [actual, result, carrier, cleanup] = await bounded(discarded);
+    const [actual, result, carrier, cleanup] = await bounded(
+      discarded,
+      "reset: discarded outcomes",
+    );
 
     expect(actual.status).toBe("rejected");
     expect(result.status).toBe("rejected");
@@ -8221,8 +8724,8 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     expect(committed(current)).toStrictEqual(base);
     expect(current.value.get()?.data?.state).toStrictEqual(base);
     expect(next.value()?.data?.state).toStrictEqual(base);
-    expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
-    await bounded(nextRoot.application.dispose());
+    expect((await bounded(next.ready, "reset: restored base"))?.data?.state).toStrictEqual(base);
+    await bounded(nextRoot.application.dispose(), "reset: next root disposal");
   } catch (cause) {
     failures.push(cause);
   }
@@ -8245,7 +8748,7 @@ test("a delayed normalized confirmation cannot replace a new prediction after Gr
     }
 
     try {
-      await bounded(Promise.allSettled(joins));
+      await bounded(Promise.allSettled(joins), "reset: cleanup joins");
     } catch (cause) {
       failures.push(cause);
     }
@@ -8331,6 +8834,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
     const checking = Promise.withResolvers<void>();
     const releaseValidation = Promise.withResolvers<void>();
     let heldValidation = false;
+    const validationInputs: ServerStateData["state"][] = [];
     const output: StandardSchemaV1<
       GraphQLResult<ServerStateData>,
       GraphQLResult<ServerStateData>
@@ -8340,6 +8844,8 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         vendor: "graphql-watch",
         validate(input) {
           const value = input as GraphQLResult<ServerStateData>;
+
+          if (value.data?.state) validationInputs.push(value.data.state);
 
           if (!heldValidation && value.data?.state.revision === -4) {
             heldValidation = true;
@@ -8717,7 +9223,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
           });
 
           stops.push(() => subscription.unsubscribe());
-          await bounded(subscribed.promise);
+          await bounded(subscribed.promise, `${invalidation}: watchQuery`);
         }
 
         stops.push(
@@ -8732,7 +9238,14 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
             optimistic: false,
             immediate: false,
             callback(diff) {
-              if (diff.complete) cacheBases.push({ data: diff.result, update: updates.at(-1) });
+              if (!diff.complete) return;
+              cacheBases.push({ data: diff.result, update: updates.at(-1) });
+
+              if (validating && diff.result.state.revision === -4 && !updates.length) {
+                expect(rawStore.value.get()?.data).toStrictEqual(diff.result);
+                expect(stateView.status()).toBe("validating");
+                expect(stateView.value()).toBeUndefined();
+              }
             },
           }),
         );
@@ -8741,13 +9254,33 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
 
         if (validating) {
           // Start checking a cache change before the shared mutation joins.
+          committed.length = 0;
           cache.writeQuery({
             query: serverStateDocument,
             variables,
             data: { state: waiting, gate: initial },
           });
 
-          await bounded(checking.promise);
+          try {
+            await bounded(checking.promise, `${invalidation}: output validation`);
+          } catch (cause) {
+            if (cause instanceof Error) {
+              Object.assign(cause, {
+                validationInputs,
+                cacheBase: cacheBases.at(-1)?.data.state,
+                committedState: committed.at(-1)?.state,
+                visibleState: rawStore.value.get()?.data?.state,
+              });
+            }
+
+            throw cause;
+          }
+
+          expect(cacheBases.at(-1)?.data).toMatchObject({ state: waiting, gate: initial });
+          expect(committed).toHaveLength(1);
+          expect(committed.at(-1)).toMatchObject({ state: waiting, gate: initial });
+          expect(stateView.status()).toBe("validating");
+          expect(stateView.value()).toBeUndefined();
         }
 
         const prepared = await registered.prepare(
@@ -8817,23 +9350,29 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
               () => stateView.value()?.data?.state.writes,
               (writes) => writes?.[0] === "before-admission",
             ),
+            `${invalidation}: before admission`,
           );
           expect(committed.at(-1)).toMatchObject({
             state: { revision: -1, writes: ["before-admission"] },
             gate: "local-only",
           });
-          expect(committed.some((data) => data.state.revision === -4)).toBe(false);
+
+          // The later application Watch admitted the provider base before its
+          // own check. That check cannot undo the subsequent local revision.
+          expect(committed.filter((data) => data.state.revision === -4)).toHaveLength(1);
+          expect(committed[0]).toMatchObject({ state: waiting, gate: initial });
         }
 
         await controlRequest(fixture, "release?gate=" + operationId, "POST");
 
         if (override) {
-          await bounded(confirming.promise);
+          await bounded(confirming.promise, `${invalidation}: onQueryUpdated`);
           await bounded(
             observed(
               () => stateView.value()?.data?.gate,
               (gate) => gate === "callback-only",
             ),
+            `${invalidation}: callback value`,
           );
           expect(committed.at(-1)).toMatchObject({
             state: { revision: -2 },
@@ -8854,6 +9393,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
               () => stateView.value()?.data?.gate,
               (gate) => gate === "after-confirmation",
             ),
+            `${invalidation}: updated value`,
           );
           expect(
             cache.readQuery({ query: serverStateDocument, variables, optimistic: false })?.gate,
@@ -8891,7 +9431,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
 
         expect(refresh).toMatchObject({ started: 2, completed: 1, pending: true });
 
-        const actual = await bounded(execution.actual);
+        const actual = await bounded(execution.actual, `${invalidation}: actual mutation`);
         const confirmed = actual?.data?.writeAtGate;
 
         if (!confirmed) throw new Error("The mutation supplied no confirmed state");
@@ -8933,7 +9473,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         // The full response now explicitly supplies gate as well as state.
         await controlRequest(fixture, "release?gate=" + queryGate, "POST");
 
-        const outcomes = await bounded(completion);
+        const outcomes = await bounded(completion, `${invalidation}: completion`);
 
         for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
 
@@ -8941,7 +9481,9 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         expect(updates).toHaveLength(1);
         expect(queryStoreLifetime(rawStore).isCurrent()).toBe(true);
         expect(stateView.source?.value).toBe(rawStore.value);
-        expect((await bounded(stateView.ready))?.data).toMatchObject({
+        expect(
+          (await bounded(stateView.ready, `${invalidation}: state ready`))?.data,
+        ).toMatchObject({
           state: confirmed,
           gate: initial,
         });
@@ -8984,6 +9526,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
               () => stateView.value()?.data?.state.revision,
               (revision) => revision === -5,
             ),
+            `${invalidation}: ordinary edit`,
           );
           expect(cacheBases.at(-1)?.data).toMatchObject({ state: ordinary, gate: initial });
           expect(committed.at(-1)).toMatchObject({ state: ordinary, gate: initial });
@@ -9038,6 +9581,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
                 operation.raw,
                 operation.retirement,
               ]),
+              `${invalidation}: cleanup outcomes`,
             );
         } catch (cause) {
           failures.push(cause);
@@ -9103,7 +9647,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         expect(visible()?.writes).toEqual([...rawInitial.writes, earlier]);
 
         await controlRequest(fixture, "release?gate=" + operationId, "POST");
-        const outcomes = await bounded(completion);
+        const outcomes = await bounded(completion, `${invalidation}: later completion`);
 
         for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
 
@@ -9119,7 +9663,10 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         expect(stateView.value()?.data?.state.writes).toEqual([...confirmed.writes, earlier]);
 
         abortEarlier.abort(new DOMException("Cancel the earlier edit", "AbortError"));
-        const [actual, result, raw, retired] = await bounded(pending);
+        const [actual, result, raw, retired] = await bounded(
+          pending,
+          `${invalidation}: earlier retirement`,
+        );
 
         if (actual.status !== "rejected" || result.status !== "rejected")
           throw new Error("The earlier operation did not cancel");
@@ -9158,7 +9705,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         }
 
         try {
-          await bounded(join);
+          await bounded(join, `${invalidation}: cleanup join`);
         } catch (cause) {
           failures.push(cause);
         }
@@ -9273,7 +9820,8 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
             completed,
             new Promise<never>((_, reject) => {
               timer = setTimeout(
-                () => reject(new Error("The direct writer did not retire")),
+                () =>
+                  reject(new Error(`${invalidation}/${mode}: direct writer retirement timed out`)),
                 5_000,
               );
             }),
@@ -9593,6 +10141,265 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
     expect(actualOutcome?.status).toBe(expectedActualOutcome);
     expect(sharedOutcome?.status).toBe(expectedActualOutcome);
     expect(rawOutcome?.status).toBe(expectedActualOutcome);
+  }
+});
+
+test.each([
+  "idle",
+  "value once",
+  "status once",
+  "unsubscribed",
+  "subscribed",
+  "second owner read",
+  "second owner subscribed",
+  "second owner suspended",
+  "second owner resumed",
+  "earlier unchanged",
+  "later unchanged",
+  "earlier Watch",
+  "later Watch",
+  "earlier hook",
+  "later hook",
+  "earlier matching Watch",
+  "later matching Watch",
+  "earlier matching hook",
+  "later matching hook",
+] as const)("an ordinary cache edit with an output gate: %s", async (mode) => {
+  type Data = { state: { __typename: "MutationState"; id: string; revision: number } };
+  const document = parse(
+    "query OrdinaryAdmission { state { __typename id revision } }",
+  ) as TypedDocumentNode<Data, EmptyVariables>;
+  const cache = new GraphQLNativeOptimismCache();
+  const client = createGraphQLClient({
+    link: new ApolloLink(
+      () =>
+        new Observable((observer) => {
+          observer.error(new Error("The admission control escaped the cache"));
+        }),
+    ),
+    nativeCache: { cache, fetchPolicy: "cache-first" },
+  });
+
+  clients.push(client);
+  const write = (revision: number) =>
+    cache.writeQuery({
+      query: document,
+      data: { state: { __typename: "MutationState", id: "admission", revision } },
+    });
+
+  write(2);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const issues = [{ message: "Rejected ordinary base" }];
+  let invalidChecks = 0;
+  const state = client.query({
+    name: "admission.state",
+    document,
+    key: () => "state",
+    validation: {
+      output: {
+        "~standard": {
+          version: 1 as const,
+          vendor: "admission",
+          validate(input: unknown) {
+            const value = input as GraphQLResult<Data>;
+
+            if (value.data?.state.revision !== -4) return { value };
+            invalidChecks++;
+            started.resolve();
+            return release.promise.then(() => ({ issues }));
+          },
+        },
+      },
+    },
+  });
+  const contract = defineContract({ namespace: "admission", operations: { state } });
+  const graph = createGraphQLNativeOptimismGraph({ contract });
+
+  graphs.add(graph);
+
+  const early = mode.startsWith("earlier");
+  const hook = mode.endsWith("hook");
+  const delivered = hook || mode.endsWith("Watch");
+  const calls: unknown[] = [];
+  const narrow = parse(
+    mode.endsWith("unchanged")
+      ? "query AdmissionStatic { state { id } }"
+      : "query AdmissionBoundary { state { revision } }",
+  );
+  const events: unknown[] = [];
+  let sample: (() => void) | undefined;
+  const firstDelivery = (diff: Cache.DiffResult<{ state: { revision?: number } }>) => {
+    if (!sample) return;
+    events.push(diff.result?.state?.revision);
+    if (diff.result?.state?.revision === -4) sample();
+  };
+  const watch = () =>
+    cache.watch<{ state: { revision?: number } }, EmptyVariables>({
+      query: mode.includes("matching") ? document : narrow,
+      optimistic: false,
+      immediate: true,
+      callback: firstDelivery,
+    });
+  let stopCache = early ? watch() : undefined;
+  const [first, second] = mountQueryOwners([() => undefined, () => undefined]).owners;
+
+  if (!first || !second) throw new Error("Missing admission Owners");
+
+  const view = bindOwner(first, graph, contract).state({});
+  const peer = bindOwner(second, graph, contract).state({});
+
+  await bounded(Promise.all([view.ready, peer.ready]));
+  const raw = view.source;
+
+  if (!raw || !peer.source) throw new Error("Missing admission Stores");
+  expect(peer.source.value).toBe(raw.value);
+  expect(raw.value.get()?.data?.state.revision).toBe(2);
+  const commits: number[] = [];
+  const stopRaw = observeQueryCommits(raw, (snapshot) => {
+    if (snapshot.hasValue && snapshot.value.data) commits.push(snapshot.value.data.state.revision);
+  });
+  let stop: (() => void) | undefined;
+
+  try {
+    if (mode === "value once") expect(view.value()?.data?.state.revision).toBe(2);
+    if (mode === "status once") expect(view.status()).toBe("ready");
+
+    if (mode === "subscribed" || mode === "unsubscribed") {
+      const visible = computed(view.value);
+
+      stop = subscribe(visible, () => undefined);
+      expect(visible.get()?.data?.state.revision).toBe(2);
+
+      if (mode === "unsubscribed") {
+        stop();
+        stop = undefined;
+      }
+    }
+
+    if (mode === "second owner subscribed" || mode === "second owner suspended")
+      stop = subscribe(computed(peer.value), () => undefined);
+
+    if (mode.startsWith("second owner")) expect(peer.value()?.data?.state.revision).toBe(2);
+
+    if (mode === "second owner suspended" || mode === "second owner resumed") {
+      second.suspend();
+      if (mode === "second owner resumed") second.resume();
+    }
+
+    // Checked subscriptions and unchanged selections alone do not admit an edit.
+    // Capture actual application delivery both before and after the base Watch.
+    if (mode.startsWith("later")) stopCache = watch();
+    const snapshot = () => ({
+      base: cache.readQuery({ query: document, optimistic: false })?.state.revision,
+      raw: raw.value.get()?.data?.state.revision,
+      commits: [...commits],
+    });
+
+    sample = () =>
+      calls.push({
+        base: cache.readQuery({ query: document, optimistic: false })?.state.revision,
+        raw: raw.value.get()?.data?.state.revision,
+        values: [view.value(), peer.value()],
+        statuses: [view.status(), peer.status()],
+      });
+    commits.length = 0;
+
+    if (hook) {
+      cache.batch({
+        update: () => write(-4),
+        onWatchUpdated(watch, diff) {
+          const value = diff.result as { state?: { revision?: number } } | undefined;
+
+          if (value?.state?.revision !== -4) return;
+          if (!calls.length) sample?.();
+          if (watch.callback === firstDelivery) events.push("hook");
+        },
+      });
+    } else write(-4);
+
+    const returned = snapshot();
+    const expectedEvents: unknown[] = [];
+
+    if (hook) expectedEvents.push("hook");
+    if (delivered) expectedEvents.push(-4);
+
+    expect(events).toStrictEqual(expectedEvents);
+    expect(returned).toStrictEqual(
+      delivered ? { base: -4, raw: -4, commits: [-4] } : { base: -4, raw: 2, commits: [] },
+    );
+    await bounded(started.promise, "ordinary admission");
+    const held = snapshot();
+
+    release.resolve();
+    expect(held).toStrictEqual(returned);
+
+    if (delivered) {
+      const outward = {
+        base: -4,
+        raw: -4,
+        values: [undefined, undefined],
+        statuses: ["validating", "validating"],
+      };
+
+      expect(calls).toStrictEqual(hook ? [outward, outward] : [outward]);
+      await bounded(observed(view.status, (status) => status === "failed"));
+      await bounded(observed(peer.status, (status) => status === "failed"));
+
+      for (const checked of [view, peer]) {
+        expect(checked.error()).toMatchObject({ name: "OperationValidationError", issues });
+        expect(checked.value()).toBeUndefined();
+      }
+
+      expect(raw.value.get()?.data?.state.revision).toBe(-4);
+      write(3);
+      await bounded(observed(view.status, (status) => status === "ready"));
+      await bounded(observed(peer.status, (status) => status === "ready"));
+      expect(view.value()?.data?.state.revision).toBe(3);
+      expect(peer.value()?.data?.state.revision).toBe(3);
+      expect(commits).toStrictEqual([-4, 3]);
+    } else {
+      const issue = await bounded(
+        observed(view.observationIssue, (current) => current?.kind === "schema"),
+        "ordinary rejection",
+      );
+
+      expect(issue).toMatchObject({ kind: "schema", issues });
+      expect(snapshot()).toStrictEqual(held);
+      expect(view.value()?.data?.state.revision).toBe(2);
+      write(3);
+      await bounded(observed(view.observationIssue, (current) => current === undefined));
+      expect(raw.value.get()?.data?.state.revision).toBe(3);
+      expect(view.value()?.data?.state.revision).toBe(3);
+      expect(commits).toStrictEqual([3]);
+    }
+
+    // The earlier delivery and its completed validation have no authority over
+    // another edit. The same schema still answers asynchronously on this turn.
+    stopCache?.();
+    stopCache = undefined;
+    commits.length = 0;
+
+    const previousChecks = invalidChecks;
+    const previousEvents = [...events];
+
+    write(-4);
+    expect(snapshot()).toStrictEqual({ base: -4, raw: 3, commits: [] });
+    const again = await bounded(
+      observed(view.observationIssue, (current) => current?.kind === "schema"),
+      "ordinary rejection after recovery",
+    );
+
+    expect(again).toMatchObject({ kind: "schema", issues });
+    expect(invalidChecks).toBeGreaterThan(previousChecks);
+    expect(events).toStrictEqual(previousEvents);
+    expect(snapshot()).toStrictEqual({ base: -4, raw: 3, commits: [] });
+    expect(view.value()?.data?.state.revision).toBe(3);
+  } finally {
+    release.resolve();
+    stop?.();
+    stopCache?.();
+    stopRaw();
   }
 });
 
@@ -10794,6 +11601,1485 @@ test.each(["veto", "nested"] as const)(
       }
 
       for (const stop of stops) stop();
+    }
+  },
+);
+
+test.each(["cached", "uncached", "matching", "veto", "hook", "subscriber", "both"] as const)(
+  "raw subscriber reentry preserves the newer checked publication with %s Apollo results",
+  async (mode) => {
+    type State = { __typename: "MutationState"; id: string; shade: string; revision: number };
+    type Data = { state: State };
+    const query = parse(
+      "query SubscriberState { state { __typename id shade: color revision } }",
+    ) as TypedDocumentNode<Data, EmptyVariables>;
+    const earlier =
+      mode === "matching" ? query : parse("query EarlierSubscriber { state { revision } }");
+    const hookFailure = new Error("Rejected application delivery");
+    const subscriberFailure = new Error("Rejected raw delivery");
+    const seedQuery = parse("query SubscriberSeed { state { __typename id color revision } }");
+    const gates = [0, 1].map(() => ({
+      old: Promise.withResolvers<void>(),
+      latest: Promise.withResolvers<void>(),
+      oldStarted: Promise.withResolvers<void>(),
+      latestStarted: Promise.withResolvers<void>(),
+      original: undefined as Promise<StandardSchemaV1.Result<GraphQLResult<Data>>> | undefined,
+    }));
+    let oldRound = true;
+    let nested = false;
+    let nestedReturned = false;
+    let observing = false;
+    let network = 0;
+    const cache = new GraphQLNativeOptimismCache(
+      mode === "uncached" ? { resultCaching: false } : {},
+    );
+    const client = createGraphQLClient({
+      link: new ApolloLink(
+        () =>
+          new Observable((observer) => {
+            network++;
+            observer.error(new Error("Unexpected subscriber-reentry network request"));
+          }),
+      ),
+      nativeCache: { cache, fetchPolicy: "cache-first" },
+    });
+
+    clients.push(client);
+    cache.writeQuery({
+      query: seedQuery,
+      data: { state: { __typename: "MutationState", id: "subscriber", color: "red", revision: 2 } },
+    });
+    const contracts = gates.map((gate, index) =>
+      defineContract({
+        namespace: "subscriber-reentry-" + index,
+        operations: {
+          state: client.query({
+            name: "subscriber-reentry.state-" + index,
+            document: query,
+            key: () => "state",
+            validation: {
+              output: {
+                "~standard": {
+                  version: 1 as const,
+                  vendor: "subscriber-reentry-" + index,
+                  validate(input: unknown) {
+                    const value = input as GraphQLResult<Data>;
+                    const revision = value.data?.state.revision;
+
+                    if (revision !== 103 && (revision !== 102 || !oldRound)) return { value };
+                    const started = revision === 102 ? gate.oldStarted : gate.latestStarted;
+                    const release = revision === 102 ? gate.old : gate.latest;
+
+                    started.resolve();
+                    const result = release.promise.then(() => {
+                      if (revision === 102 && index === 1)
+                        throw new Error("Superseded subscriber check rejected");
+
+                      return { value };
+                    });
+
+                    if (revision === 102) gate.original ??= result;
+                    void result.catch(() => undefined);
+                    return result;
+                  },
+                },
+              },
+            },
+          }),
+        },
+      }),
+    );
+    const pairs = contracts.map((contract) => {
+      const graph = createGraphQLNativeOptimismGraph({ contract });
+
+      graphs.add(graph);
+      return { contract, graph };
+    });
+
+    type View = ReturnType<ImportedApi<(typeof contracts)[number]>["state"]>;
+    const views: View[] = [];
+    const stops: (() => void)[] = [];
+    const samples: {
+      source: string;
+      payload: number | undefined;
+      cache: number | undefined;
+      raw: (number | undefined)[];
+      status: string[];
+      values: (number | undefined)[];
+    }[] = [];
+    const sample = (source: string, payload?: number) => {
+      if (!observing || views.length !== 2) return;
+      samples.push({
+        source,
+        payload,
+        cache: cache.readQuery({ query, optimistic: false })?.state.revision,
+        raw: views.map((view) => view.source?.value.get()?.data?.state.revision),
+        status: views.map((view) => view.status()),
+        values: views.map((view) => view.value()?.data?.state.revision),
+      });
+    };
+    const write = (revision: number) =>
+      cache.writeQuery({
+        query,
+        data: { state: { __typename: "MutationState", id: "subscriber", shade: "red", revision } },
+      });
+
+    // The first application Watch selects only a subset of the two readers' fields.
+    const first = (diff: Cache.DiffResult<{ state: { revision: number } }>) =>
+      sample("earlier", diff.result?.state?.revision);
+
+    stops.push(
+      cache.watch({ query: earlier, optimistic: false, immediate: true, callback: first }),
+    );
+    stops.push(
+      cache.watch<Data>({
+        query,
+        optimistic: false,
+        callback(diff) {
+          sample("watch", diff.result?.state?.revision);
+        },
+      }),
+    );
+    const waitStatus = (index: number, status: ReturnType<View["status"]>) => {
+      const view = views[index];
+
+      if (!view) throw new Error("Missing checked subscriber view");
+      return bounded(observed(view.status, (actual) => actual === status));
+    };
+
+    try {
+      mountQueryOwners(
+        pairs.map(({ graph, contract }) => (owner) => {
+          views.push(bindOwner(owner, graph, contract).state({}));
+        }),
+      );
+      const raws = views.map((view) => {
+        if (!view.source) throw new Error("Missing raw subscriber Store");
+        return view.source;
+      });
+
+      expect(raws).toHaveLength(2);
+      expect(raws[0]).not.toBe(raws[1]);
+      await bounded(Promise.all(views.map((view) => view.ready)));
+      expect(views.map((view) => view.value()?.data?.state.revision)).toStrictEqual([2, 2]);
+      expect(raws.map((raw) => raw.value.get()?.data?.state.revision)).toStrictEqual([2, 2]);
+
+      for (const raw of raws)
+        stops.push(
+          subscribe(raw.value, (value) => {
+            const revision = value?.data?.state.revision;
+
+            sample("raw", revision);
+
+            if (revision === 102 && !nested) {
+              nested = true;
+              if (mode === "subscriber" || mode === "both") throw subscriberFailure;
+              write(103);
+              nestedReturned = true;
+              sample("nested-return");
+            }
+          }),
+        );
+
+      for (const view of views)
+        stops.push(subscribe(computed(view.value), () => sample("checked")));
+
+      const reads = spyOn(cache, "diff");
+      let beforeHook: number | undefined;
+      let thrown: unknown;
+
+      observing = true;
+
+      try {
+        cache.batch({
+          update: () => write(102),
+          onWatchUpdated(watch, diff) {
+            const data = diff.result as Data | undefined;
+
+            beforeHook ??= reads.mock.calls.filter(
+              ([input]) => !("callback" in input) && !("returnPartialData" in input),
+            ).length;
+            sample("hook", data?.state?.revision);
+            if (watch.callback !== first || data?.state?.revision !== 102) return;
+            if (mode === "veto") return false;
+            if (mode === "hook" || mode === "both") throw hookFailure;
+          },
+        });
+        sample("outer-return");
+      } catch (cause) {
+        thrown = cause;
+        sample("outer-throw");
+      } finally {
+        reads.mockRestore();
+      }
+
+      expect(beforeHook).toBe(mode === "matching" ? 0 : 1);
+      expect(samples[0]).toStrictEqual({
+        source: "hook",
+        payload: 102,
+        cache: 102,
+        raw: [102, 102],
+        status: ["validating", "validating"],
+        values: [undefined, undefined],
+      });
+      expect(nested).toBe(true);
+
+      const deliveries = (source: string) =>
+        samples.filter((event) => event.source === source).map((event) => event.payload);
+
+      if (mode === "both") {
+        expect(thrown).toBeInstanceOf(AggregateError);
+
+        const errors = thrown instanceof AggregateError ? thrown.errors : [];
+
+        expect(errors).toHaveLength(2);
+        expect(errors[0]).toBe(hookFailure);
+        expect(errors[1]).toBe(subscriberFailure);
+      } else if (mode === "hook") expect(thrown).toBe(hookFailure);
+      else if (mode === "subscriber") expect(thrown).toBe(subscriberFailure);
+      else expect(thrown).toBeUndefined();
+
+      const failedDelivery = mode === "both" || mode === "subscriber";
+
+      if (failedDelivery) {
+        expect(nestedReturned).toBe(false);
+        expect(deliveries("earlier")).toStrictEqual(mode === "both" ? [] : [102]);
+        expect(samples.at(-1)?.source).toBe("outer-throw");
+        expect(raws.map((raw) => raw.value.get()?.data?.state.revision)).toStrictEqual([102, 102]);
+
+        write(103);
+        sample("recovered");
+      } else {
+        expect(samples.at(-1)?.source).toBe(mode === "hook" ? "outer-throw" : "outer-return");
+        expect(nestedReturned).toBe(true);
+      }
+
+      const interrupted = mode === "hook" || mode === "both";
+      const accepted = mode !== "veto" && !interrupted;
+
+      expect(deliveries("earlier")).toStrictEqual(accepted ? [102, 103] : [103]);
+      expect(deliveries("watch")).toStrictEqual(interrupted ? [103] : [102, 103]);
+      await bounded(Promise.all(gates.map((gate) => gate.oldStarted.promise)));
+      await bounded(Promise.all(gates.map((gate) => gate.latestStarted.promise)));
+      expect(cache.readQuery({ query, optimistic: false })?.state.revision).toBe(103);
+      expect(raws.map((raw) => raw.value.get()?.data?.state.revision)).toStrictEqual([103, 103]);
+      expect(views.map((view) => view.status())).toStrictEqual(["validating", "validating"]);
+      expect(views.map((view) => view.value())).toStrictEqual([undefined, undefined]);
+      expect(samples.some((event) => event.source === "raw" && event.payload === 102)).toBe(true);
+      expect(samples.some((event) => event.source === "hook")).toBe(true);
+      expect(samples.some((event) => event.source === "watch" && event.cache === 103)).toBe(true);
+      gates[0]!.latest.resolve();
+      await waitStatus(0, "ready");
+      expect(views[0]!.value()?.data?.state.revision).toBe(103);
+      expect(views[1]!.status()).toBe("validating");
+      expect(views[1]!.value()).toBeUndefined();
+      gates[1]!.latest.resolve();
+      await waitStatus(1, "ready");
+
+      const originals = gates.map((gate) => {
+        if (!gate.original) throw new Error("Missing superseded subscriber validation");
+        return gate.original;
+      });
+
+      for (const gate of gates) gate.old.resolve();
+
+      const outcomes = await bounded(Promise.allSettled(originals));
+
+      expect(outcomes.map((outcome) => outcome.status)).toStrictEqual(["fulfilled", "rejected"]);
+
+      if (outcomes[0]?.status !== "fulfilled" || !("value" in outcomes[0].value))
+        throw new Error("Missing the original validated subscriber result");
+
+      expect(outcomes[0].value.value.data?.state.revision).toBe(102);
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(views.map((view) => view.value()?.data?.state.revision)).toStrictEqual([103, 103]);
+      expect(raws.map((raw) => raw.value.get()?.data?.state.revision)).toStrictEqual([103, 103]);
+
+      oldRound = false;
+      write(102);
+      await bounded(Promise.all(views.map((_, index) => waitStatus(index, "ready"))));
+      expect(cache.readQuery({ query, optimistic: false })?.state.revision).toBe(102);
+      expect(raws.map((raw) => raw.value.get()?.data?.state.revision)).toStrictEqual([102, 102]);
+      expect(views.map((view) => view.value()?.data?.state.revision)).toStrictEqual([102, 102]);
+      expect(deliveries("earlier")).toStrictEqual(accepted ? [102, 103, 102] : [103, 102]);
+      expect(deliveries("watch")).toStrictEqual(interrupted ? [103, 102] : [102, 103, 102]);
+
+      for (const event of samples) {
+        if (event.source === "hook" || event.source === "earlier" || event.source === "watch")
+          expect(event.payload).toBe(event.cache);
+
+        expect(event.raw).toStrictEqual([event.cache, event.cache]);
+
+        for (const [index, status] of event.status.entries()) {
+          if (status === "validating") expect(event.values[index]).toBeUndefined();
+          else {
+            expect(status).toBe("ready");
+            expect(event.values[index]).toBe(event.cache);
+          }
+        }
+      }
+
+      expect(network).toBe(0);
+    } finally {
+      observing = false;
+
+      for (const gate of gates) {
+        gate.old.resolve();
+        gate.latest.resolve();
+      }
+
+      for (const stop of stops) stop();
+    }
+  },
+);
+
+test.each([
+  "earlier hook",
+  "later hook",
+  "earlier Watch",
+  "later Watch",
+  "earlier delayed diff",
+  "later delayed diff",
+  "cached earlier hook",
+  "cached later hook",
+  "cached earlier Watch",
+  "cached later Watch",
+] as const)("a nested edit during %s preserves native Apollo delivery", async (mode) => {
+  type Data = { revision: number };
+  const document = parse("query ReentrantProvider { revision }") as TypedDocumentNode<
+    Data,
+    EmptyVariables
+  >;
+  const boundary = parse("query ReentrantApplication { revision }");
+  const earlier = mode.includes("earlier");
+  const hook = mode.endsWith("hook");
+  const delayed = mode.endsWith("diff");
+  const cached = mode.startsWith("cached");
+  const options = cached ? {} : { resultCaching: false };
+  const run = async (cache: InMemoryCache) => {
+    const stops: (() => void)[] = [];
+    const trace: { source: string; payload: number; live: number }[] = [];
+    const write = (revision: number) => cache.writeQuery({ query: document, data: { revision } });
+    const current = () => cache.readQuery({ query: document, optimistic: false })?.revision;
+    const readers: (() => void)[] = [];
+    const ready: (() => Promise<unknown>)[] = [];
+    const stores: (() => number | undefined)[] = [];
+    const old = Promise.withResolvers<void>();
+    const latest = Promise.withResolvers<void>();
+    const checks: Promise<StandardSchemaV1.Result<GraphQLResult<Data>>>[] = [];
+    const rejection = new Error("Superseded application output");
+    const starts: { reader: number; revision: number }[] = [];
+    const history: number[][] = [];
+    let network = 0;
+    let active = false;
+    let observing = false;
+    let settled = false;
+    let entered = false;
+    let returned = false;
+    let nestedError: unknown;
+    let firstHook = true;
+    let ordinal = 0;
+    const inspect = (source: string, payload: number) => {
+      const index = ordinal++;
+      const live = current();
+
+      if (live === undefined) throw new Error("Missing live Apollo revision");
+      trace[index] = { source, payload, live };
+
+      if (active && readers.length) {
+        expect(stores.map((read) => read())).toStrictEqual([live, live]);
+        expect(history).toStrictEqual([[], []]);
+      }
+
+      for (const read of readers) read();
+    };
+    const reenter = () => {
+      if (entered) return;
+      entered = true;
+
+      try {
+        write(103);
+        returned = true;
+        inspect("nested return", 103);
+      } catch (cause) {
+        nestedError = cause;
+        throw cause;
+      }
+    };
+    const application = (diff: Cache.DiffResult<Data>) => {
+      if (!observing || !diff.complete) return;
+      inspect("Watch", diff.result.revision);
+      if (mode.endsWith("Watch") && diff.result.revision === 102) reenter();
+    };
+    const register = () =>
+      cache.watch<Data>({
+        query: boundary,
+        optimistic: false,
+        immediate: true,
+        callback: application,
+      });
+
+    write(2);
+    if (earlier) stops.push(register());
+
+    try {
+      if (cache instanceof GraphQLNativeOptimismCache) {
+        const client = createGraphQLClient({
+          link: new ApolloLink(
+            () =>
+              new Observable((observer) => {
+                network++;
+                observer.error(new Error("The application edit escaped the cache"));
+              }),
+          ),
+          nativeCache: { cache, fetchPolicy: "cache-first" },
+        });
+
+        clients.push(client);
+
+        for (const index of [0, 1]) {
+          const contract = defineContract({
+            namespace: "nested-application-" + index,
+            operations: {
+              state: client.query({
+                name: "nested-application.state-" + index,
+                document,
+                key: () => "state",
+                validation: {
+                  output: {
+                    "~standard": {
+                      version: 1 as const,
+                      vendor: "nested-application",
+                      validate(input: unknown) {
+                        const value = input as GraphQLResult<Data>;
+                        const revision = value.data?.revision;
+
+                        if (!active || (revision !== 102 && revision !== 103)) return { value };
+                        starts.push({ reader: index, revision });
+                        const gate = revision === 102 ? old : latest;
+                        const check = gate.promise.then(() => {
+                          if (revision === 102 && index === 1) throw rejection;
+
+                          return { value };
+                        });
+
+                        checks.push(check);
+                        void check.catch(() => undefined);
+                        return check;
+                      },
+                    },
+                  },
+                },
+              }),
+            },
+          });
+          const graph = createGraphQLNativeOptimismGraph({ contract });
+          const owner = mountQueryOwners().owners[0];
+
+          graphs.add(graph);
+          if (!owner) throw new Error("Missing application edit Owner");
+
+          const view = bindOwner(owner, graph, contract).state({});
+
+          await bounded(view.ready);
+          expect(view.value()?.data?.revision).toBe(2);
+
+          const raw = view.source;
+
+          if (!raw) throw new Error("Missing reentrant application Store");
+
+          const commits: number[] = [];
+
+          history.push(commits);
+          stops.push(
+            observeQueryCommits(raw, (snapshot) => {
+              if (active && snapshot.hasValue && snapshot.value.data)
+                commits.push(snapshot.value.data.revision);
+            }),
+          );
+          stores.push(() => raw.value.get()?.data?.revision);
+          ready.push(() => bounded(observed(view.status, (status) => status === "ready")));
+          readers.push(() => {
+            const revision = current();
+
+            expect(raw.value.get()?.data?.revision).toBe(revision);
+
+            if (active && !settled && (revision === 102 || revision === 103)) {
+              expect(view.status()).toBe("validating");
+              expect(view.value()).toBeUndefined();
+            } else {
+              expect(view.status()).toBe("ready");
+              expect(view.value()?.data?.revision).toBe(revision);
+            }
+          });
+        }
+
+        expect(readers).toHaveLength(2);
+        expect(stores).toHaveLength(2);
+        expect(history).toStrictEqual([[], []]);
+      } else {
+        // Give plain Apollo the same registration boundary and two real base readers.
+        for (const index of [0, 1])
+          stops.push(
+            cache.watch({
+              query: document,
+              optimistic: false,
+              immediate: true,
+              callback(diff) {
+                if (!diff.complete) throw new Error("Incomplete Apollo reference " + index);
+              },
+            }),
+          );
+      }
+
+      if (!earlier) stops.push(register());
+
+      let failure: unknown;
+      let delayedReads = 0;
+      const original = cache.diff.bind(cache);
+
+      type IncrementalDiff = Record<
+        Extract<keyof Parameters<InMemoryCache["write"]>[0], symbol>,
+        DiffIncrementalInfo | undefined
+      >;
+
+      // Resume the real second base diff after the nested broadcast. When the
+      // application registered last, the first provider's diff is already queued.
+      function observeDiff<T, V extends OperationVariables>(
+        options: Cache.DiffOptions<T, V> & IncrementalDiff,
+      ): Cache.InternalDiffResultWithDataState<T>;
+      function observeDiff<T, V extends OperationVariables>(
+        options: Cache.DiffOptions<T, V>,
+      ): Cache.DiffResult<T>;
+      function observeDiff(
+        options: Cache.DiffOptions,
+      ): Cache.DiffResult<unknown> | Cache.InternalDiffResultWithDataState<unknown> {
+        const diff = original<Data>(options);
+
+        if (
+          active &&
+          !entered &&
+          !options.optimistic &&
+          "callback" in options &&
+          options.callback !== application &&
+          diff.result?.revision === 102 &&
+          ++delayedReads === 2
+        ) {
+          if (stores.length)
+            expect(stores.map((read) => read())).toStrictEqual(earlier ? [102, 102] : [2, 2]);
+
+          reenter();
+        }
+
+        return diff;
+      }
+
+      const probe = delayed ? spyOn(cache, "diff").mockImplementation(observeDiff) : undefined;
+
+      active = true;
+      observing = true;
+
+      try {
+        if (hook) {
+          cache.batch({
+            update: () => write(102),
+            onWatchUpdated(watch, diff) {
+              const value = diff.result as Data | undefined;
+
+              if (value?.revision !== 102) return;
+
+              if (firstHook) {
+                firstHook = false;
+                inspect("first hook", value.revision);
+              }
+
+              if (watch.callback !== application) return;
+              inspect("hook", value.revision);
+              // Return normally and let Apollo decide whether to deliver its
+              // original payload. The nested write uses no outer hook.
+              reenter();
+            },
+          });
+        } else write(102);
+      } catch (cause) {
+        failure = cause;
+      } finally {
+        probe?.mockRestore();
+      }
+
+      expect(entered).toBe(true);
+      if (delayed) expect(delayedReads).toBe(2);
+      expect(current()).toBe(103);
+
+      if (cached) {
+        // Apollo's active memoized Watch can reject recursive recomputation
+        // after the normalized write. No application return is inferred here.
+        expect(returned).toBe(false);
+        expect(failure).toBe(nestedError);
+        expect(failure).toMatchObject({ message: "already recomputing" });
+      } else {
+        expect(failure).toBeUndefined();
+        expect(returned).toBe(true);
+        for (const read of readers) read();
+
+        if (readers.length) {
+          // A display Watch can start a check even before its base diff is
+          // admitted. A superseded base alone must never create a Store commit.
+          const superseded = !earlier && delayed;
+          const prior = starts.filter(({ revision }) => revision === 102);
+          const newer = starts.filter(({ revision }) => revision === 103);
+          const owners = (round: typeof starts) => round.map(({ reader }) => reader).sort();
+
+          expect(owners(newer)).toStrictEqual([0, 1]);
+
+          if (!superseded) expect(owners(prior)).toStrictEqual([0, 1]);
+          else expect(new Set(owners(prior)).size).toBe(prior.length);
+
+          expect(starts).toStrictEqual([...prior, ...newer]);
+
+          // Capture the live revision at each application boundary, separately
+          // from the payload Apollo saved before calling the update hook.
+          const outward = trace.filter(({ source }) => source !== "nested return");
+          const revisions = superseded ? [103] : [102, 103];
+
+          expect(outward.map(({ live }) => live)).toStrictEqual(
+            hook ? [102, 102, 103, 103] : revisions,
+          );
+
+          // The nested broadcast is inside the outer signal batch. The two
+          // computed commit observers receive the single surviving snapshot.
+          expect(history).toStrictEqual([[103], [103]]);
+          latest.resolve();
+          await bounded(Promise.all(ready.map((wait) => wait())));
+          settled = true;
+          for (const read of readers) read();
+          old.resolve();
+          const results = await bounded(Promise.allSettled(checks));
+
+          expect(results).toHaveLength(starts.length);
+
+          for (const [index, result] of results.entries()) {
+            const check = starts[index];
+
+            if (!check) throw new Error("Lost application check ownership");
+
+            if (check.revision === 102 && check.reader === 1) {
+              if (result.status !== "rejected") throw new Error("Lost late application rejection");
+
+              expect(result.reason).toBe(rejection);
+            } else {
+              if (result.status !== "fulfilled" || !("value" in result.value))
+                throw new Error("Lost the original application result");
+
+              expect(result.value.value.data?.revision).toBe(check.revision);
+            }
+          }
+
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          for (const read of readers) read();
+        }
+      }
+
+      active = false;
+
+      // Check a fresh revision and then a genuine return to the original
+      // revision, independently of any older payload Apollo delivered.
+      for (const revision of [104, 102]) {
+        write(revision);
+        expect(current()).toBe(revision);
+        await bounded(Promise.all(ready.map((wait) => wait())));
+        for (const read of readers) read();
+      }
+
+      for (const commits of history) {
+        const newer = commits.indexOf(103);
+
+        if (!cached) expect(newer).toBeGreaterThanOrEqual(0);
+        if (newer >= 0) expect(commits.slice(newer)).toStrictEqual([103]);
+      }
+
+      expect(network).toBe(0);
+      return trace;
+    } finally {
+      active = false;
+      observing = false;
+      for (const stop of stops) stop();
+      old.resolve();
+      latest.resolve();
+      await bounded(Promise.allSettled(checks));
+    }
+  };
+
+  const native = await run(new InMemoryCache(options));
+
+  try {
+    const actual = await run(new GraphQLNativeOptimismCache(options));
+
+    expect(actual).toStrictEqual(native);
+  } catch (cause) {
+    process.stderr.write("Apollo reference " + JSON.stringify({ mode, native }) + "\n");
+    throw cause;
+  }
+
+  const initial = delayed && !earlier ? 103 : 102;
+
+  expect(native[0]).toStrictEqual({
+    source: hook ? "first hook" : "Watch",
+    payload: initial,
+    live: initial,
+  });
+  expect(native.slice(-2)).toStrictEqual([
+    { source: "Watch", payload: 104, live: 104 },
+    { source: "Watch", payload: 102, live: 102 },
+  ]);
+
+  if (!cached) {
+    expect(native).toContainEqual({ source: "nested return", payload: 103, live: 103 });
+    expect(native).toContainEqual({ source: "Watch", payload: 103, live: 103 });
+
+    if (hook)
+      expect(native.slice(0, -2)).toContainEqual({ source: "Watch", payload: 102, live: 103 });
+  }
+});
+
+test.each(["once", "veto", "hook", "both", "multiple", "repeated", "nested", "modify"] as const)(
+  "an early selection failure preserves Apollo delivery and error identity: %s",
+  async (mode) => {
+    type Selected = { state: { __typename: "MutationState"; id: string; shade: string } };
+    type Narrow = { state: { __typename: "MutationState"; id: string; revision: number } };
+    const selected = parse(
+      "query PolicySelection { state { __typename id shade: derivedColor } }",
+    ) as TypedDocumentNode<Selected, EmptyVariables>;
+    const peer = parse(
+      "query SecondSelection { state { __typename id shade: derivedColor } }",
+    ) as TypedDocumentNode<Selected, EmptyVariables>;
+    const earlier = parse(
+      "query EarlierPolicy { state { __typename id revision } }",
+    ) as TypedDocumentNode<Narrow, EmptyVariables>;
+    const selection = new Error("Selection failed");
+    const peerFailure = new Error("Second selection failed");
+    const hook = new Error("Application hook failed");
+    const nested = new Error("Nested selection failed");
+    const interrupt = mode === "hook" || mode === "both" || mode === "multiple";
+    const attempts: number[] = [];
+    const hooks: number[] = [];
+    const deliveries: number[] = [];
+    const failures: unknown[] = [];
+    const cache = new GraphQLNativeOptimismCache({
+      resultCaching: mode === "once",
+      typePolicies: {
+        MutationState: {
+          fields: {
+            derivedColor: {
+              read(_stored: unknown, { readField }) {
+                // The earlier Watch never selects this field and the checked
+                // document depends on revision only through this application read.
+                const revision = readField<number>("revision");
+
+                if (revision === 102 || (mode === "nested" && revision === 103)) {
+                  const first = !attempts.includes(revision);
+
+                  attempts.push(revision);
+
+                  if (mode !== "hook" && (first || mode === "repeated"))
+                    throw revision === 102 ? selection : nested;
+
+                  if (mode === "multiple" && attempts.length === 2) throw peerFailure;
+                }
+
+                return "shade-" + revision;
+              },
+            },
+          },
+        },
+      },
+    });
+    const client = createGraphQLClient({
+      link: new ApolloLink(
+        () =>
+          new Observable((observer) => {
+            observer.error(new Error("Unexpected policy network request"));
+          }),
+      ),
+      nativeCache: { cache, fetchPolicy: "cache-first" },
+    });
+
+    clients.push(client);
+    const write = (revision: number) =>
+      cache.writeQuery({
+        query: earlier,
+        data: { state: { __typename: "MutationState", id: "errors", revision } },
+      });
+
+    write(2);
+    const first = (diff: Cache.DiffResult<Narrow>) => {
+      const revision = diff.result?.state?.revision;
+
+      if (revision !== undefined && revision !== 2) deliveries.push(revision);
+    };
+    const stop = cache.watch<Narrow, EmptyVariables>({
+      query: earlier,
+      optimistic: false,
+      immediate: true,
+      callback: first,
+    });
+    const contracts = [0, 1].map((index) =>
+      defineContract({
+        namespace: "selection-errors-" + index,
+        operations: {
+          selected: client.query({
+            name: "selection.selected-" + index,
+            document: mode === "multiple" && index === 1 ? peer : selected,
+            key: () => "selected",
+          }),
+          revision: client.query({
+            name: "selection.revision-" + index,
+            document: earlier,
+            key: () => "revision",
+          }),
+        },
+      }),
+    );
+
+    type Api = ImportedApi<(typeof contracts)[number]>;
+    const views: ReturnType<Api["selected"]>[] = [];
+    const revisions: ReturnType<Api["revision"]>[] = [];
+    let unsubscribe: (() => void) | undefined;
+
+    try {
+      mountQueryOwners(
+        contracts.map((contract) => (owner) => {
+          const graph = createGraphQLNativeOptimismGraph({ contract });
+          const api = bindOwner(owner, graph, contract);
+
+          graphs.add(graph);
+          views.push(api.selected({}));
+          revisions.push(api.revision({}));
+        }),
+      );
+      await bounded(Promise.all([...views, ...revisions].map((view) => view.ready)));
+      const raw = revisions[0]?.source;
+
+      if (!raw) throw new Error("Missing the narrow Store");
+
+      const current = () => revisions.map((view) => view.source?.value.get()?.data?.state.revision);
+      const visible = () => views.map((view) => view.value()?.data?.state.shade);
+      const hookSamples: unknown[] = [];
+
+      expect(current()).toStrictEqual([2, 2]);
+      expect(visible()).toStrictEqual(["shade-2", "shade-2"]);
+
+      if (mode === "nested")
+        unsubscribe = subscribe(raw.value, (value) => {
+          if (value?.data?.state.revision !== 102) return;
+
+          try {
+            write(103);
+          } catch (cause) {
+            failures.push(cause);
+          }
+        });
+
+      try {
+        if (mode === "modify") {
+          cache.modify({
+            id: "MutationState:errors",
+            fields: { revision: () => 102 },
+          });
+        } else {
+          cache.batch({
+            update: () => write(102),
+            onWatchUpdated(watch, diff) {
+              if (watch.callback !== first) return;
+              const data = diff.result as Narrow | undefined;
+
+              if (data?.state.revision !== 102) return;
+              hooks.push(data.state.revision);
+              hookSamples.push({
+                raw: current(),
+                cache: cache.readQuery({ query: earlier })?.state.revision,
+                failures: [...attempts],
+              });
+              if (interrupt) throw hook;
+              if (mode === "veto") return false;
+            },
+          });
+        }
+      } catch (cause) {
+        failures.push(cause);
+      }
+
+      const reads = mode === "multiple" ? [102, 102] : [102];
+
+      expect(hooks).toStrictEqual(mode === "modify" ? [] : [102]);
+      expect(hookSamples).toStrictEqual(
+        mode === "modify" ? [] : [{ raw: [102, 102], cache: 102, failures: reads }],
+      );
+      expect(deliveries).toStrictEqual(
+        interrupt || mode === "veto" ? [] : mode === "nested" ? [102, 103] : [102],
+      );
+      expect(failures).toHaveLength(mode === "nested" ? 2 : 1);
+
+      if (mode === "both" || mode === "multiple") {
+        const [error] = failures;
+
+        expect(error).toBeInstanceOf(AggregateError);
+        if (!(error instanceof AggregateError)) throw error;
+
+        const errors = error.errors;
+
+        expect(errors).toHaveLength(mode === "multiple" ? 3 : 2);
+        expect(errors[0]).toBe(hook);
+        expect(errors[1]).toBe(selection);
+        if (mode === "multiple") expect(errors[2]).toBe(peerFailure);
+      } else {
+        if (mode === "nested") expect(failures[0]).toBe(nested);
+        expect(failures.at(-1)).toBe(mode === "hook" ? hook : selection);
+      }
+
+      if (mode === "repeated") expect(attempts.length).toBeGreaterThan(1);
+
+      if (mode === "nested") {
+        expect(cache.readQuery({ query: earlier })?.state.revision).toBe(103);
+        expect(current()).toStrictEqual([103, 103]);
+      }
+
+      write(104);
+      expect(deliveries.at(-1)).toBe(104);
+      expect(current()).toStrictEqual([104, 104]);
+      expect(visible()).toStrictEqual(["shade-104", "shade-104"]);
+    } finally {
+      unsubscribe?.();
+      stop();
+    }
+  },
+);
+
+test.each([
+  "cached hook",
+  "uncached hook",
+  "cached Watch",
+  "uncached Watch",
+  "cached layered hook",
+  "uncached layered hook",
+  "cached layered Watch",
+  "uncached layered Watch",
+  "cached later matching Watch",
+  "uncached later matching Watch",
+  "cached later narrow Watch",
+  "uncached later narrow Watch",
+  "cached later matching hook",
+  "uncached later matching hook",
+  "cached later narrow hook",
+  "uncached later narrow hook",
+  "cached direct earlier matching Watch",
+  "cached direct later matching Watch",
+  "cached direct earlier narrow Watch",
+  "cached direct later narrow Watch",
+  "cached direct earlier matching hook",
+  "cached direct later matching hook",
+  "cached direct earlier narrow hook",
+  "cached direct later narrow hook",
+] as const)("an ordinary refill reaches both checked readers before the first %s", async (mode) => {
+  type Data = {
+    state: { __typename: "MutationState"; id: string; shade: string; revision: number };
+  };
+  const document = parse(
+    "query RefilledState { state { __typename id shade: color revision } }",
+  ) as TypedDocumentNode<Data, EmptyVariables>;
+  const earlier = parse("query EarlierRevision { state { revision } }");
+  const unrelated: TypedDocumentNode<{ otherRevision: number }, EmptyVariables> = parse(
+    "query UnrelatedLayer { otherRevision }",
+  );
+  const layered = mode.includes("layered");
+  const direct = mode.includes("direct");
+  const later = mode.includes("later");
+  const matching = mode.includes("matching");
+  const cache = new GraphQLNativeOptimismCache(
+    mode.startsWith("uncached") ? { resultCaching: false } : {},
+  );
+  let network = 0;
+  const client = createGraphQLClient({
+    link: new ApolloLink(
+      () =>
+        new Observable((observer) => {
+          network++;
+          observer.error(new Error("The refill escaped the cache"));
+        }),
+    ),
+    nativeCache: { cache, fetchPolicy: "cache-first" },
+  });
+
+  clients.push(client);
+  const refill = (revision: number) =>
+    cache.writeQuery({
+      query: document,
+      data: { state: { __typename: "MutationState", id: "subscriber", shade: "red", revision } },
+    });
+
+  refill(2);
+  const releases = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const starts: number[] = [];
+  const contracts = releases.map((release, index) =>
+    defineContract({
+      namespace: "refill-" + index,
+      operations: {
+        state: client.query({
+          name: "refill.state-" + index,
+          document,
+          key: () => "state",
+          validation: {
+            output: {
+              "~standard": {
+                version: 1 as const,
+                vendor: "checked-refill",
+                validate(input: unknown) {
+                  const value = input as GraphQLResult<Data>;
+
+                  if (value.data?.state.revision !== 102) return { value };
+                  starts.push(index);
+                  return release.promise.then(() => ({ value }));
+                },
+              },
+            },
+          },
+        }),
+      },
+    }),
+  );
+  const pairs = contracts.map((contract) => {
+    const graph = createGraphQLNativeOptimismGraph({ contract });
+
+    graphs.add(graph);
+    return { contract, graph };
+  });
+
+  type View = ReturnType<ImportedApi<(typeof contracts)[number]>["state"]>;
+  const views: View[] = [];
+  const deliveries: string[] = [];
+  const observe = (source: string, revision: number | undefined) => {
+    if (revision !== 102) return;
+    deliveries.push(source);
+    expect(cache.readQuery({ query: document })?.state.revision).toBe(102);
+
+    for (const view of views) {
+      expect(view.source?.value.get()?.data?.state.revision).toBe(102);
+      expect(view.status()).toBe("validating");
+      expect(view.value()).toBeUndefined();
+    }
+
+    expect([...starts].sort()).toStrictEqual([0, 1]);
+  };
+  const first = (event: Cache.DiffResult<{ state: { revision: number } }>) =>
+    observe("Watch", event.result?.state?.revision);
+
+  const applicationWatch = () =>
+    cache.watch<{ state: { revision: number } }, EmptyVariables>({
+      query: matching ? document : earlier,
+      optimistic: false,
+      immediate: true,
+      callback: first,
+    });
+  let stop = later ? undefined : applicationWatch();
+
+  try {
+    mountQueryOwners(
+      pairs.map(({ graph, contract }) => (owner) => {
+        views.push(bindOwner(owner, graph, contract).state({}));
+      }),
+    );
+    expect(views).toHaveLength(2);
+    await bounded(Promise.all(views.map((view) => view.ready)));
+
+    const raw = () => views.map((view) => view.source?.value.get()?.data?.state.revision);
+    const checked = () => views.map((view) => view.value()?.data?.state.revision);
+
+    expect(raw()).toStrictEqual([2, 2]);
+    expect(checked()).toStrictEqual([2, 2]);
+
+    // Both base Watches have delivered 2 before this application Watch joins.
+    // Its unchanged initial delivery cannot admit the next write.
+    if (later) stop = applicationWatch();
+
+    if (layered) {
+      cache.recordOptimisticTransaction((layer) => {
+        layer.writeQuery({ query: unrelated, data: { otherRevision: 73 } });
+      }, "unrelated-refill");
+    }
+
+    if (!direct)
+      expect(cache.evict({ id: "MutationState:subscriber", fieldName: "color" })).toBe(true);
+
+    expect(cache.diff({ query: document, optimistic: false }).complete).toBe(direct);
+    expect(raw()).toStrictEqual([2, 2]);
+    expect(checked()).toStrictEqual([2, 2]);
+
+    if (layered) {
+      expect(cache.readQuery({ query: unrelated, optimistic: true })).toStrictEqual({
+        otherRevision: 73,
+      });
+      expect(cache.readQuery({ query: unrelated, optimistic: false })).toBeNull();
+    }
+
+    expect(starts).toStrictEqual([]);
+
+    if (mode.endsWith("hook")) {
+      cache.batch({
+        update: () => refill(102),
+        onWatchUpdated(watch, diff) {
+          const data = diff.result as Data | undefined;
+
+          if (later && data?.state?.revision === 102 && !deliveries.length)
+            observe("first hook", data.state.revision);
+
+          if (watch.callback === first) observe("hook", data?.state?.revision);
+        },
+      });
+      expect(deliveries).toStrictEqual(later ? ["first hook", "hook", "Watch"] : ["hook", "Watch"]);
+    } else {
+      refill(102);
+      expect(deliveries).toStrictEqual(["Watch"]);
+    }
+
+    for (const [index, release] of releases.entries()) {
+      const view = views[index];
+
+      if (!view) throw new Error("Missing mounted refill reader");
+      expect(view.status()).toBe("validating");
+      release.resolve();
+      await bounded(observed(view.status, (status) => status === "ready"));
+      expect(view.value()?.data?.state.revision).toBe(102);
+
+      if (index === 0) {
+        expect(views[1]?.status()).toBe("validating");
+        expect(views[1]?.value()).toBeUndefined();
+      }
+    }
+
+    expect([...starts].sort()).toStrictEqual([0, 1]);
+    expect(raw()).toStrictEqual([102, 102]);
+    expect(checked()).toStrictEqual([102, 102]);
+
+    if (layered)
+      expect(cache.readQuery({ query: unrelated, optimistic: true })).toStrictEqual({
+        otherRevision: 73,
+      });
+
+    expect(network).toBe(0);
+  } finally {
+    for (const release of releases) release.resolve();
+    stop?.();
+    if (layered) cache.removeOptimistic("unrelated-refill");
+  }
+});
+
+test.each(["retire A", "replace A with C", "replace A with C and reject C"] as const)(
+  "an earlier narrow Watch sees live B when a sampled reader leaves: %s",
+  async (mode) => {
+    type Data = {
+      state: { __typename: "MutationState"; id: string; shade: string; revision: number };
+    };
+    const document = parse(
+      "query RetirementWrite { state { __typename id shade: color revision } }",
+    ) as TypedDocumentNode<Data, EmptyVariables>;
+    const earlier = parse("query RetirementBoundary { state { revision } }");
+    const cache = new GraphQLNativeOptimismCache();
+    let network = 0;
+    const client = createGraphQLClient({
+      link: new ApolloLink(
+        () =>
+          new Observable((observer) => {
+            network++;
+            observer.error(new Error("The replacement escaped the cache"));
+          }),
+      ),
+      nativeCache: { cache, fetchPolicy: "cache-first" },
+    });
+
+    clients.push(client);
+    const write = (revision: number) =>
+      cache.writeQuery({
+        query: document,
+        data: { state: { __typename: "MutationState", id: "cohort", shade: "red", revision } },
+      });
+
+    write(2);
+    const gate = Promise.withResolvers<void>();
+    const gateC = Promise.withResolvers<void>();
+    const rejectionC = new Error("The resumed cohort view rejected 102");
+    const rejectsC = mode === "replace A with C and reject C";
+    const initialC: number[] = [];
+    let checksB = 0;
+    let checksC = 0;
+    let resuming = false;
+    let retirement: Promise<void> | undefined;
+
+    const acquire = (label: "A" | "B" | "C") => {
+      // Distinct documents keep the first internal sample local to A. B also
+      // selects color, which the earlier application Watch never reads.
+      const selection = parse(
+        "query Cohort" + label + " { state { __typename id shade: color revision } }",
+      ) as TypedDocumentNode<Data, EmptyVariables>;
+      const contract = defineContract({
+        namespace: "cohort-" + label,
+        operations: {
+          state: client.query({
+            name: "cohort.state-" + label,
+            document: selection,
+            key: () => "state",
+            validation: {
+              output: {
+                "~standard": {
+                  version: 1 as const,
+                  vendor: "checked-cohort",
+                  validate(input: unknown) {
+                    const value = input as GraphQLResult<Data>;
+
+                    if (value.data?.state.revision !== 102) return { value };
+
+                    if (label === "B") {
+                      checksB++;
+                      return gate.promise.then(() => ({ value }));
+                    }
+
+                    if (label === "C" && rejectsC) {
+                      checksC++;
+                      return gateC.promise.then(() => ({ value }));
+                    }
+
+                    return { value };
+                  },
+                },
+              },
+            },
+          }),
+        },
+      });
+      const graph = createGraphQLNativeOptimismGraph({ contract });
+      const owner = mountQueryOwners().owners[0];
+
+      graphs.add(graph);
+
+      if (!owner) throw new Error("Missing the mounted cohort reader");
+      const view = bindOwner(owner, graph, contract).state({});
+
+      return { owner, view, selection };
+    };
+    const first = acquire("A");
+
+    await bounded(first.view.ready);
+    expect(first.view.value()?.data?.state.revision).toBe(2);
+    const joining = mode === "retire A" ? undefined : acquire("C");
+
+    if (joining) {
+      await bounded(joining.view.ready);
+      expect(joining.view.value()?.data?.state.revision).toBe(2);
+      joining.owner.suspend();
+    }
+
+    // Register the outward Watch after A's readers and before either Watch of B.
+    const boundary: unknown[] = [];
+    const beforeRetirement: unknown[] = [];
+    const order: string[] = [];
+    const original = cache.diff.bind(cache);
+    const diffs = spyOn(cache, "diff");
+    let recording = false;
+    let survivor: typeof first | undefined;
+
+    const stop = cache.watch<{ state: { revision: number } }, EmptyVariables>({
+      query: earlier,
+      optimistic: false,
+      immediate: true,
+      callback(event) {
+        if (!recording) return;
+        const view = survivor?.view;
+
+        order.push("outward");
+        const live = view?.source?.value.get()?.data?.state;
+        const status = view?.status();
+        const visible = view?.value();
+        const checkedC =
+          rejectsC && joining
+            ? {
+                status: joining.view.status(),
+                value: joining.view.value(),
+                error: joining.view.error(),
+                checks: checksC,
+              }
+            : undefined;
+
+        boundary.push({
+          revision: event.result?.state?.revision,
+          retired: first.owner.signal.aborted,
+          order: [...order],
+          initialC: [...initialC],
+          joinedRevision: joining?.view.source?.value.get()?.data?.state.revision,
+          ...(rejectsC && { checkedC }),
+          live: live && { ...live },
+          status,
+          visible,
+          checksB,
+        });
+      },
+    });
+
+    try {
+      const second = acquire("B");
+
+      survivor = second;
+      await bounded(second.view.ready);
+      expect(second.view.value()?.data?.state.revision).toBe(2);
+
+      type IncrementalDiff = Record<
+        Extract<keyof Parameters<InMemoryCache["write"]>[0], symbol>,
+        DiffIncrementalInfo | undefined
+      >;
+
+      // The narrow Watch diff runs before Apollo calls onWatchUpdated. In that
+      // hook Hesperia applies A's queued delivery, then reads B's missing selection.
+      // Retire A in B's real selection read, before its result can reach B.
+      function observeDiff<T, V extends OperationVariables>(
+        options: Cache.DiffOptions<T, V> & IncrementalDiff,
+      ): Cache.InternalDiffResultWithDataState<T>;
+      function observeDiff<T, V extends OperationVariables>(
+        options: Cache.DiffOptions<T, V>,
+      ): Cache.DiffResult<T>;
+      function observeDiff(
+        options: Cache.DiffOptions,
+      ): Cache.DiffResult<unknown> | Cache.InternalDiffResultWithDataState<unknown> {
+        const diff = original<{ state?: { revision?: number } }>(options);
+
+        const revision = diff.result?.state?.revision;
+
+        if (!recording || !diff.complete || revision !== 102 || options.optimistic) return diff;
+
+        if ("callback" in options) {
+          if (options.query === earlier) order.push("narrow diff");
+
+          // C's own immediate Watch initializes it separately on resume.
+          if (
+            resuming &&
+            options.query === joining?.selection &&
+            "immediate" in options &&
+            options.immediate
+          ) {
+            initialC.push(revision);
+            order.push("C initial");
+          }
+
+          return diff;
+        }
+
+        if (options.query !== second.selection || retirement) return diff;
+        const a = first.view.source?.value.get()?.data?.state.revision;
+        const b = second.view.source?.value.get()?.data?.state.revision;
+
+        beforeRetirement.push({ first: a, second: b });
+        if (a !== 102 || b !== 2) return diff;
+        order.push("B selection");
+        retirement = first.owner.dispose();
+
+        if (joining) {
+          resuming = true;
+
+          try {
+            joining.owner.resume();
+          } finally {
+            resuming = false;
+          }
+        }
+
+        return diff;
+      }
+
+      diffs.mockImplementation(observeDiff);
+
+      recording = true;
+      write(102);
+      recording = false;
+
+      // Both snapshots were taken inside the broadcast. Include B's first
+      // delivery even if the setup was missed or its own later Watch repaired it.
+      expect({ beforeRetirement, boundary }).toStrictEqual({
+        beforeRetirement: [{ first: 102, second: 2 }],
+        boundary: [
+          {
+            revision: 102,
+            retired: true,
+            order: joining
+              ? ["narrow diff", "B selection", "C initial", "outward"]
+              : ["narrow diff", "B selection", "outward"],
+            initialC: joining ? [102] : [],
+            joinedRevision: joining ? 102 : undefined,
+            ...(rejectsC && {
+              checkedC: { status: "validating", value: undefined, error: undefined, checks: 1 },
+            }),
+            checksB: 1,
+            live: { __typename: "MutationState", id: "cohort", shade: "red", revision: 102 },
+            status: "validating",
+            visible: undefined,
+          },
+        ],
+      });
+
+      if (!retirement) throw new Error("The sampled reader did not retire");
+      await bounded(retirement);
+      retirement = undefined;
+
+      const assertRejectedC = () => {
+        if (!joining) throw new Error("Missing the resumed cohort reader");
+        expect(joining.view.status()).toBe("failed");
+        expect(joining.view.error()).toBe(rejectionC);
+        expect(joining.view.value()).toBeUndefined();
+        expect(joining.view.source?.value.get()?.data?.state.revision).toBe(102);
+      };
+
+      if (rejectsC) {
+        if (!joining) throw new Error("Missing the resumed cohort reader");
+        gateC.reject(rejectionC);
+        await bounded(observed(joining.view.status, (status) => status === "failed"));
+        assertRejectedC();
+        expect(second.view.source?.value.get()?.data?.state.revision).toBe(102);
+        expect(second.view.status()).toBe("validating");
+        expect(second.view.value()).toBeUndefined();
+        expect(second.view.error()).toBeUndefined();
+      }
+
+      gate.resolve();
+      await bounded(observed(second.view.status, (status) => status === "ready"));
+      expect(second.view.value()?.data?.state.revision).toBe(102);
+
+      if (rejectsC) assertRejectedC();
+      else if (joining) {
+        await bounded(observed(joining.view.value, (next) => next?.data?.state.revision === 102));
+        expect(joining.view.source?.value.get()?.data?.state.revision).toBe(102);
+      }
+
+      write(103);
+      await bounded(observed(second.view.value, (value) => value?.data?.state.revision === 103));
+
+      if (joining) {
+        await bounded(observed(joining.view.value, (next) => next?.data?.state.revision === 103));
+
+        if (rejectsC) {
+          expect(joining.view.source?.value.get()?.data?.state.revision).toBe(103);
+          expect(joining.view.status()).toBe("ready");
+          expect(joining.view.error()).toBeUndefined();
+        }
+      }
+
+      expect(checksB).toBe(1);
+      expect(checksC).toBe(rejectsC ? 1 : 0);
+      expect(initialC).toStrictEqual(joining ? [102] : []);
+      expect(network).toBe(0);
+    } finally {
+      recording = false;
+      diffs.mockRestore();
+      stop();
+      gate.resolve();
+      gateC.resolve();
+      if (retirement) await bounded(retirement);
     }
   },
 );

@@ -21,6 +21,7 @@ export interface CacheNotice<T> {
   readonly supersedesExecution?: object;
   readonly supplied: readonly Path[];
   readonly rawPublication?: true;
+  readonly refreshPublication?: true;
 }
 
 function own(value: unknown, name: string): unknown {
@@ -329,9 +330,58 @@ export function replayDirectFields(
   }
 }
 
+// Compare only the own fields of records along a path we just restored.
+// A spread of frozen cache data can differ in writability without predicting a field.
+function matchesRestoredRecord(
+  previous: unknown,
+  predicted: object,
+  fields: PropertyDescriptorMap,
+): boolean {
+  if (!previous || typeof previous !== "object" || !Object.isExtensible(predicted)) return false;
+
+  const prototype = Object.getPrototypeOf(predicted);
+
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    Object.getPrototypeOf(previous) !== prototype
+  )
+    return false;
+
+  const frozen = Object.isFrozen(previous);
+
+  if (!frozen && !Object.isExtensible(previous)) return false;
+
+  const keys = Reflect.ownKeys(fields);
+  const before = Reflect.ownKeys(previous);
+
+  return (
+    keys.length === before.length &&
+    keys.every((key, index) => {
+      if (typeof key !== "string" || key !== before[index]) return false;
+
+      const prior = Object.getOwnPropertyDescriptor(previous, key);
+      const field = fields[key]!;
+
+      return (
+        !!prior &&
+        Object.hasOwn(prior, "value") &&
+        Object.hasOwn(field, "value") &&
+        prior.enumerable &&
+        prior.writable === !frozen &&
+        prior.configurable === !frozen &&
+        field.enumerable &&
+        field.writable &&
+        field.configurable &&
+        Object.is(prior.value, field.value)
+      );
+    })
+  );
+}
+
 function restoreField(previous: unknown, predicted: unknown, path: Path, start: number): unknown {
   if (start === path.length) return previous;
   if (!predicted || typeof predicted !== "object" || Array.isArray(predicted)) return predicted;
+  if (Object.is(previous, predicted)) return predicted;
 
   const key = path[start]!;
   const field = Object.getOwnPropertyDescriptor(predicted, key);
@@ -339,15 +389,17 @@ function restoreField(previous: unknown, predicted: unknown, path: Path, start: 
   if (!field || !Object.hasOwn(field, "value")) return predicted;
 
   const value = restoreField(own(previous, key), field.value, path, start + 1);
-
-  if (Object.is(value, field.value)) return predicted;
-
+  const unchanged = Object.is(value, field.value);
   const descriptors = Object.getOwnPropertyDescriptors(predicted);
 
-  if (value === undefined) delete descriptors[key];
-  else descriptors[key] = { ...field, value };
+  if (!unchanged) {
+    if (value === undefined) delete descriptors[key];
+    else descriptors[key] = { ...field, value };
+  }
 
-  return Object.create(Object.getPrototypeOf(predicted), descriptors);
+  if (matchesRestoredRecord(previous, predicted, descriptors)) return previous;
+
+  return unchanged ? predicted : Object.create(Object.getPrototypeOf(predicted), descriptors);
 }
 
 /** Apply the same confirmed response paths when Aeolia folds the remaining predictions. @internal */
@@ -507,7 +559,7 @@ export function observeConfirmations<T>(
       if (pending?.waiting.delete(reader)) deliver(pending, diff, false, true);
       else deliver({ fields, waiting: new Set(), failures: [] }, diff, false, true);
     },
-    receive(diff: Cache.DiffResult<T>) {
+    receive(diff: Cache.DiffResult<T>, rawPublication = false) {
       if (stopped) return;
 
       // Apollo installs the Watch before its synchronous first delivery.
@@ -518,11 +570,17 @@ export function observeConfirmations<T>(
 
       if (pending?.waiting.delete(reader)) {
         try {
-          deliver(pending, diff, false);
+          deliver(pending, diff, false, rawPublication);
         } catch (cause) {
           pending.failures.push(cause);
         }
-      } else notify({ diff, supplied: [] });
+      } else {
+        notify({
+          diff,
+          supplied: [],
+          ...(rawPublication ? { rawPublication: true as const } : {}),
+        });
+      }
     },
     stop() {
       stopped = true;

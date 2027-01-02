@@ -277,7 +277,7 @@ export function rawQueryPool(graph: Graph, environment: DataBindingEnvironment) 
           () => current.providers.delete(held),
           () => undefined,
         );
-        owner.onCleanup(close);
+        owner.onRelease(close);
         environment.lifetime.addEventListener("abort", close, { once: true });
         if (environment.lifetime.aborted) close();
         assertCurrent();

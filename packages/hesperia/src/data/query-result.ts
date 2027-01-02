@@ -81,6 +81,8 @@ export function createPreparedQueryResult<T, P>(
   retain: ValidationWorkTracker,
   completedResult: () => QueryCompletion<unknown> | undefined,
   observedValue?: (input: unknown) => { readonly value: T } | undefined,
+  prepareSampleCheck?: (input: unknown) => { start(): (() => void) | undefined } | undefined,
+  retainedEdit?: (input: unknown) => object | undefined,
 ): PreparedQueryResult<T> {
   type State = QueryResultState<T>;
   type Observed = { readonly value: T } | undefined;
@@ -101,6 +103,7 @@ export function createPreparedQueryResult<T, P>(
     epoch: number,
     lease: QueryStoreLifetime,
     success: object | undefined,
+    readSuccess: () => object | undefined,
   ): Readable<State> {
     const assertActive = (): void => {
       const aborted = owner.signal.aborted
@@ -117,12 +120,13 @@ export function createPreparedQueryResult<T, P>(
     const assertSample = (): void => {
       assertActive();
 
-      if (success !== currentSuccess())
+      if (success !== readSuccess())
         throw new RenderFault("query-reset-expired", "A newer result superseded this validation");
     };
 
     try {
       assertSample();
+      const sampleCheck = prepareSampleCheck?.(input);
       let delivery: Promise<void> | undefined;
       const validation = observeQueryValidation(schema, input, (original) =>
         retain(retireValidation(original, () => delivery)),
@@ -135,6 +139,7 @@ export function createPreparedQueryResult<T, P>(
         });
       }
 
+      const finishSampleCheck = sampleCheck?.start();
       const completion = new Promise<StandardSchemaV1.Result<T>>((resolve, reject) => {
         queueMicrotask(() => {
           try {
@@ -154,7 +159,7 @@ export function createPreparedQueryResult<T, P>(
           return;
         }
 
-        const selectedState = success === currentSuccess() ? next : empty;
+        const selectedState = success === readSuccess() ? next : empty;
 
         attemptedDelivery = true;
         state.set(selectedState);
@@ -162,8 +167,14 @@ export function createPreparedQueryResult<T, P>(
 
       delivery = completion
         .then(
-          (value) => publish({ kind: "value", value: requireOperationValue(value, assertSample) }),
-          (reason: unknown) => publish({ kind: "failed", reason }),
+          (value) => {
+            finishSampleCheck?.();
+            publish({ kind: "value", value: requireOperationValue(value, assertSample) });
+          },
+          (reason: unknown) => {
+            finishSampleCheck?.();
+            publish({ kind: "failed", reason });
+          },
         )
         .catch((reason: unknown) => {
           if (attemptedDelivery && state.peek() !== validating) {
@@ -197,14 +208,26 @@ export function createPreparedQueryResult<T, P>(
       : undefined;
   }
 
+  // Landing the superseded request still advances its success and progress.
+  // The retained Store publication keeps the same checked output attempt until
+  // another Store write replaces it. Operation-specific results use their own identity.
+  const rawSuccess = (input: unknown) => retainedEdit?.(input) ?? currentSuccess();
+  const rawExecution = (input: unknown) => (retainedEdit?.(input) ? undefined : currentExecution());
+
   function sample(
     input: unknown,
     epoch: number,
     lease: QueryStoreLifetime,
     observed: Observed,
-    execution: object | undefined = currentExecution(),
+    completion?: QueryCompletion<unknown>,
   ): Sample {
-    const success = currentSuccess();
+    const readSuccess = completion ? currentSuccess : () => rawSuccess(input);
+    const success = readSuccess();
+    const execution = completion?.hasProgress
+      ? completion.execution
+      : completion
+        ? currentExecution()
+        : rawExecution(input);
     const matches = (item: Sample | undefined): item is Sample =>
       item !== undefined &&
       item.epoch === epoch &&
@@ -218,7 +241,7 @@ export function createPreparedQueryResult<T, P>(
     if (matches(last)) return last;
     const state = observed
       ? signal<State>({ kind: "value", value: observed.value })
-      : validate(input, epoch, lease, success);
+      : validate(input, epoch, lease, success, readSuccess);
     const next = { input, epoch, lease, observed, state, execution, success };
 
     last = next;
@@ -309,7 +332,7 @@ export function createPreparedQueryResult<T, P>(
       throw new RenderFault("query-reset-expired", "The acquired Query Store was retired");
 
     if (caller && owner.context.target !== "server") trackQuerySuccess(caller());
-    const success = currentSuccess();
+    const success = rawSuccess(input);
 
     // A Watch can publish a new checked sample without changing the raw signal.
     // Track that publication for live readers, outside the two-facet transfer source.
@@ -326,7 +349,7 @@ export function createPreparedQueryResult<T, P>(
       else store.progress.get();
     }
 
-    const execution = currentExecution();
+    const execution = rawExecution(input);
 
     if (
       visible?.observed !== observed ||
@@ -350,8 +373,8 @@ export function createPreparedQueryResult<T, P>(
       !lease.isCurrent() ||
       !store.available.peek() ||
       !Object.is(input, store.value.peek()) ||
-      success !== currentSuccess() ||
-      (execution !== undefined && execution !== currentExecution()) ||
+      success !== rawSuccess(input) ||
+      (execution !== undefined && execution !== rawExecution(input)) ||
       (observedValue && Signal.subtle.untrack(() => observedValue(input)) !== observed)
     )
       throw new RenderFault("query-reset-expired", "The Query result changed during its read");
@@ -378,10 +401,10 @@ export function createPreparedQueryResult<T, P>(
 
     if (
       selected.epoch !== graph.resetVersion.peek() ||
-      selected.execution !== currentExecution() ||
+      selected.execution !== rawExecution(selected.input) ||
       selected.lease !== readLifetime() ||
       !selected.lease.isCurrent() ||
-      selected.success !== currentSuccess() ||
+      selected.success !== rawSuccess(selected.input) ||
       !store.available.peek() ||
       !Object.is(selected.input, store.value.peek()) ||
       selected.observed !== observedValue?.(selected.input)
@@ -441,7 +464,7 @@ export function createPreparedQueryResult<T, P>(
         graph.resetVersion.get(),
         lease,
         observedValue?.(completion.value),
-        completion.hasProgress ? completion.execution : undefined,
+        completion,
       );
 
       // A synchronous schema may start a new execution.
@@ -609,7 +632,7 @@ export function createPreparedQueryResult<T, P>(
                         if (!live()) return;
 
                         try {
-                          if (pending.success !== currentSuccess()) {
+                          if (pending.success !== rawSuccess(snapshot.value)) {
                             select(snapshot);
                             return;
                           }
@@ -618,7 +641,7 @@ export function createPreparedQueryResult<T, P>(
 
                           if (!live()) return;
 
-                          if (pending.success !== currentSuccess()) {
+                          if (pending.success !== rawSuccess(snapshot.value)) {
                             select(snapshot);
                             return;
                           }

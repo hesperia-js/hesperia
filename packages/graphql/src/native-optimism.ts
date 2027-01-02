@@ -27,6 +27,7 @@ import {
 import type { DeepPartial } from "@apollo/client/utilities";
 import {
   beginObservationBroadcast,
+  hasBaseReaders,
   hasPreparedObservations,
   invalidateObservationReads,
   observationGeneration,
@@ -38,6 +39,7 @@ import {
   prepareRefresh,
   recordObservationDiff,
   withObservationReads,
+  withObservedEdits,
 } from "./native-observation.ts";
 import { matchRefresh, type QueryRefresh } from "./query-publication.ts";
 import type { GraphQLResult } from "./types.ts";
@@ -898,8 +900,6 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       delete batch.beforeBroadcast;
       const publish = () => {
         before?.();
-        beginObservationBroadcast(this);
-
         const confirmed =
           batch.ambiguous || !batch.confirmation?.fields.size ? undefined : batch.confirmation;
 
@@ -913,7 +913,12 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
           delete batch.refresh;
 
           population.publishing = refresh;
-          batchSignals(() => prepareRefresh(this, refresh));
+          batchSignals(() => beginObservationBroadcast(this, false, refresh));
+        } else {
+          beginObservationBroadcast(
+            this,
+            !confirmed && !population.publishing && !hasNativePrediction(population),
+          );
         }
 
         return broadcastConfirmation(this, confirmed, () => {
@@ -922,8 +927,10 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
             prepareCacheDisplays(this, confirmed);
           }
 
-          preparePeerPredictions(this, hasNativePrediction(population));
-          return confirmed || population.publishing || population.slots.length
+          const predicted = hasNativePrediction(population);
+
+          preparePeerPredictions(this, predicted);
+          return confirmed || population.publishing || predicted
             ? super.broadcastWatches(options)
             : this.#broadcastEdits(options);
         });
@@ -949,7 +956,8 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
     // Apollo's onWatchUpdated batch prepass runs before the update starts.
     if (!population.updateDepth && (!batch || batch.started)) {
-      if (hasPreparedObservations(this)) batchSignals(() => beginObservationBroadcast(this));
+      if (hasPreparedObservations(this))
+        batchSignals(() => beginObservationBroadcast(this, !hasNativePrediction(population)));
       else beginObservationBroadcast(this);
     }
 
@@ -957,8 +965,9 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       if (population.updateDepth || (batch && !batch.started))
         return super.broadcastWatches(options);
 
-      if (population.slots.length) {
-        batchSignals(() => preparePeerPredictions(this, hasNativePrediction(population)));
+      // An unrelated Apollo layer separates diffs but owns no peer prediction.
+      if (hasNativePrediction(population)) {
+        batchSignals(() => preparePeerPredictions(this, true));
 
         return super.broadcastWatches(options);
       }
@@ -993,14 +1002,23 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       if (generation !== observationGeneration(this)) return;
     }
 
-    super.broadcastWatches({
-      ...options,
-      onWatchUpdated: (watch, diff, previous) => {
-        if (generation === observationGeneration(this)) prepareObservedEdit(this, watch, diff);
+    if (!hasBaseReaders(this)) return super.broadcastWatches(options);
 
-        return application?.call(this, watch, diff, previous);
-      },
-    });
+    // Install current samples for synchronous hook reads, but let Apollo finish
+    // recording its own Watch history before a Store subscriber can edit again.
+    batchSignals(() =>
+      withObservedEdits(this, () =>
+        super.broadcastWatches({
+          ...options,
+          onWatchUpdated: (watch, diff, previous) => {
+            if (generation === observationGeneration(this))
+              prepareObservedEdit(this, watch, diff, !!application, previous);
+
+            return application?.call(this, watch, diff, previous);
+          },
+        }),
+      ),
+    );
   }
 
   override removeOptimistic(id: string): void {

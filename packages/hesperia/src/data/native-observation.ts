@@ -49,6 +49,8 @@ export type MappedObservation =
       readonly confirmedPaths?: readonly (readonly string[])[];
       /** The native adapter separately supplies checked views for this raw publication. */
       readonly rawPublication?: true;
+      /** Allow replacement while the checked view of this normalized refresh is pending. @internal */
+      readonly refreshPublication?: true;
       /** An intervening edit may replace this active request's value while the request settles. */
       readonly supersedesExecution?: object;
     }

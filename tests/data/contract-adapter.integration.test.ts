@@ -1280,6 +1280,35 @@ test("raw query views share one processing issue and one Hesperia diagnostic per
     expect(fetches).toBe(2);
     expect(receivers).toHaveLength(1);
 
+    // The same security choice cannot authorize a different Data application
+    // to acquire this Graph/key. A distinct key can still be acquired.
+    const otherApplicationWindow = new Window();
+    const otherApplicationRoot = createRuntimeRoot(
+      otherApplicationWindow.document.body as unknown as Element,
+    );
+
+    windows.push(otherApplicationWindow);
+    roots.push(otherApplicationRoot);
+    bootstrapDataBindingRoot(otherApplicationRoot.owner, {
+      application: createDataApplication(),
+      security: () => ({ kind: "none" }),
+    });
+    const otherApplicationApi = bindImported(
+      otherApplicationRoot.owner,
+      imported,
+    ) as typeof imported;
+
+    expect(views[1]!.value()).toBe("initial");
+    await expect(otherApplicationApi.query("key").ready).rejects.toThrow(
+      "The raw Query Store belongs to another Data partition",
+    );
+    expect(fetches).toBe(2);
+    expect(committed.value.get()).toBe("initial");
+    await expect(otherApplicationApi.query("other-application-key").ready).resolves.toBe("initial");
+    expect(fetches).toBe(3);
+    expect(receivers).toHaveLength(1);
+    expect(committed.value.get()).toBe("initial");
+
     const captureApplicationDiagnostic = (notify: () => void): void => {
       const reporter = spyOn(console, "error").mockImplementation((...args) => {
         if (args.length === 1 && (args[0] === cause || args[0] === terminalCause)) {
