@@ -30,6 +30,13 @@ and the fixtures resolve the same Aeolia installation. After bundling,
 imports or a second Aeolia installation. Both checks run when the golden server
 starts.
 
+For the six browser entry points bundled directly by `server.ts`, Bun collects
+the TSX imports it encounters together. They share one TypeScript checking
+session through `@hesperia/compiler/tooling`. The server emits each module with
+its own filename and options, then closes the session before returning the
+JavaScript to Bun. Further TSX imports discovered in that output start a new
+batch. The production and development fixture builds remain separate.
+
 The focused commands are `bun run test:chromium`, `bun run test:firefox`, and
 `bun run test:webkit`. Install the matching browser binaries once with
 `bun run install:browsers` when the machine does not already have them.

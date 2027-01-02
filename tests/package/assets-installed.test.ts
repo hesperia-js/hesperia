@@ -1,3 +1,4 @@
+import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
@@ -105,6 +106,8 @@ test("packed packages render built-in asset views in all three browser engines",
 
     await copyFixture("src/routes/+page.tsx");
 
+    await copyFixture("src/routes/+route.ts");
+
     const manifestPath = join(application, "package.json");
 
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
@@ -160,7 +163,7 @@ test("packed packages render built-in asset views in all three browser engines",
     }
 
     for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-      const browser = await engine.launch();
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
       try {
         const page = await browser.newPage();

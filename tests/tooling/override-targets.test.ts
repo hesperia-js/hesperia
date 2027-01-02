@@ -5,6 +5,9 @@ import { prepareBuild } from "../../packages/tooling/src/project.ts";
 
 test("a package replacement uses its public declarations and browser implementation", async () => {
   const parent = resolve(import.meta.dir, "../../.hesperia");
+
+  await mkdir(parent, { recursive: true });
+
   const root = await mkdtemp(join(parent, "override-package-types-"));
 
   try {
@@ -41,6 +44,7 @@ test("a package replacement uses its public declarations and browser implementat
     await writeFile(
       join(root, "hesperia.config.json"),
       JSON.stringify({
+        target: { version: 1, runtime: "browser", profile: "static" },
         resolutionOverrides: { browser: { "chosen-library": "replacement-library" } },
       }),
     );
@@ -48,6 +52,22 @@ test("a package replacement uses its public declarations and browser implementat
     await writeFile(
       join(root, "app.tsx"),
       'import { label } from "chosen-library"; export default function App() { return <html><head/><body><span>{label.toUpperCase()}</span></body></html>; }',
+    );
+
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      [
+        'import { route } from "hesperia/routing";',
+        "export default route({ render: {",
+        '  clientRender: "required", ssr: "forbidden", stream: "forbidden",',
+        '  ssg: "forbidden", hydration: "forbidden",',
+        "} });",
+      ].join("\n"),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return null; }",
     );
 
     const built = await prepareBuild(root).catch((error) => {

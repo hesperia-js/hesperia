@@ -14,6 +14,7 @@ Keep branches short-lived and use these names in this repository:
 | ------------------- | --------------------- | ------------------------ |
 | `feature/<name>`    | New features          | `feature/native-routing` |
 | `fix/<name>`        | Fixes and hotfixes    | `fix/route-matching`     |
+| `work/<name>`       | Other project work    | `work/cli-checks`        |
 | `release/<VERSION>` | Release stabilization | `release/1.0.0`          |
 
 Fork branch names are exempt, though following the same convention is welcome.
@@ -24,8 +25,8 @@ branch version must match the shared root and publishable-package versions, with
 a `v` prefix. See [CI and npm releases](docs/ci.md) for required checks, supported
 versions, and publishing steps.
 
-Open feature and fix pull requests against `main`. During release stabilization,
-open release-fix pull requests from `fix/<name>` against the relevant
+Open feature, fix, and work pull requests against `main`. During release
+stabilization, open release-fix pull requests from `fix/<name>` against the relevant
 `release/<VERSION>` branch.
 
 Use the [pull request template](.github/pull_request_template.md) to explain the
@@ -41,15 +42,15 @@ Use Bun to install dependencies and run the development tools:
 
 ```sh
 bun install
-bun run build
-bun run typecheck
 bun run test
+bun run typecheck
 bun run lint
 bun run fmt:check
 ```
 
-Build before typechecking: consumer checks resolve the package's emitted
-declarations in `dist/`. `bun run check` performs that build first, then runs
+The test command builds the workspace before running the tests. Typechecking
+uses the resulting declarations in `dist/`. After editing a package, rebuild
+before checking its consumers. `bun run check` builds the workspace once, then runs
 typechecking, lint, formatting checks, and the deterministic, browser, package,
 golden, and editor test suites.
 

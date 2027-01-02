@@ -68,6 +68,7 @@ test("an installed boundary can wait again while preserving its synchronous nati
   await app.settled();
 
   const input = target.querySelector("input")!;
+
   input.value = "local native state";
 
   pending.set(true);
@@ -89,6 +90,174 @@ test("an installed boundary can wait again while preserving its synchronous nati
   expect(errors).toStrictEqual([]);
 
   app.dispose();
+});
+
+test("a boundary keeps an earlier query live when the newest query and another graph leave", async () => {
+  const target = container();
+  const refreshed = deferred<string>();
+  const requests: number[] = [];
+  let refreshing = false;
+  const query = createQuery({
+    name: "async.members",
+    key: (id: number) => `member/${id}`,
+    fetch: (id: number) => {
+      requests.push(id);
+
+      return refreshing ? refreshed.promise : Promise.resolve(String(id));
+    },
+  });
+  const contract = defineContract({ namespace: "async-members", operations: { query } });
+  const first = createGraph({ contract });
+  const second = createGraph({ contract });
+  const graphFor = (id: number) => (id === 2 ? second : first);
+  const ids = [0, 1, 2];
+
+  await Promise.all(ids.map((id) => graphFor(id).api.query(id).revalidate()));
+
+  let visible!: State<number[]>;
+  const Row = defineComponent<{ id: number }>((owner, props) =>
+    createContractApi(owner, graphFor(props.id()), contract).query(props.id()).value(),
+  );
+  const App = defineComponent((owner) => {
+    visible = createClient(owner).state(ids);
+    return asyncBoundary(
+      owner,
+      "rows",
+      () => "loading",
+      (content) =>
+        region(content, "list", () => visible().map((id) => componentItem(Row, { id }, "row", id))),
+    );
+  });
+  const app = mount(target, App, {});
+
+  try {
+    await app.settled();
+
+    expect(target.textContent).toBe("012");
+
+    visible.set([0]);
+
+    await app.settled();
+
+    expect(target.textContent).toBe("0");
+
+    requests.length = 0;
+
+    await second.reset();
+    await app.settled();
+
+    expect(target.textContent).toBe("0");
+    expect(requests).toStrictEqual([]);
+
+    refreshing = true;
+    const reset = first.reset();
+
+    expect(target.textContent).toBe("loading");
+
+    refreshed.resolve("updated");
+
+    await reset;
+    await app.settled();
+
+    expect(target.textContent).toBe("updated");
+    expect(requests).toStrictEqual([0]);
+  } finally {
+    app.dispose();
+
+    first.dispose();
+    second.dispose();
+  }
+});
+
+test("a reinserted suspended row still recovers when the last active row leaves", async () => {
+  const target = container();
+  const fresh = deferred<string>();
+  const updated = deferred<void>();
+  const requests: number[] = [];
+  let refreshing = false;
+  const query = createQuery({
+    name: "async.reinserted",
+    key: (id: number) => `row/${id}`,
+    fetch: (id: number) => {
+      if (!refreshing) return Promise.resolve(String(id));
+
+      requests.push(id);
+
+      return fresh.promise;
+    },
+  });
+  const contract = defineContract({ namespace: "async-reinserted", operations: { query } });
+  const graph = createGraph({ contract });
+  const ids = [0, 1];
+
+  await Promise.all(ids.map((id) => graph.api.query(id).revalidate()));
+
+  let visible!: State<number[]>;
+  let first!: Owner;
+  const Row = defineComponent<{ id: number }>((owner, props) => {
+    const id = props.id();
+    const value = createContractApi(owner, graph, contract).query(id).value();
+
+    if (id === 0) first = owner;
+
+    if (value === "updated") createClient(owner).effect(() => updated.resolve());
+
+    return value;
+  });
+  const App = defineComponent((owner) => {
+    visible = createClient(owner).state(ids);
+    return asyncBoundary(
+      owner,
+      "rows",
+      () => "loading",
+      (content) =>
+        region(content, "list", () => visible().map((id) => componentItem(Row, { id }, "row", id))),
+    );
+  });
+  const app = mount(target, App, {});
+
+  try {
+    await app.settled();
+
+    expect(target.textContent).toBe("01");
+
+    const previous = first;
+
+    visible.set([]);
+    await app.settled();
+
+    expect(target.textContent).toBe("");
+
+    visible.set(ids);
+    await app.settled();
+
+    expect(first).not.toBe(previous);
+    expect(target.textContent).toBe("01");
+
+    first.suspend();
+    visible.set([0]);
+    await app.settled();
+
+    expect(first.state).toBe("suspended");
+    expect(target.textContent).toBe("0");
+
+    refreshing = true;
+    const reset = graph.reset();
+
+    expect(target.textContent).toBe("loading");
+
+    fresh.resolve("updated");
+
+    await reset;
+    await updated.promise;
+    await app.settled();
+
+    expect(target.textContent).toBe("updated");
+    expect(requests).toStrictEqual([0]);
+  } finally {
+    app.dispose();
+    graph.dispose();
+  }
 });
 
 test("reset fetch success still reports a fresh content construction failure and cleans up its lifetime", async () => {
@@ -200,6 +369,7 @@ function deferred<T>() {
     resolve = yes;
     reject = no;
   });
+
   return { promise, resolve, reject };
 }
 
@@ -327,6 +497,7 @@ test("async boundary installs the completed tree before descendant-first effects
         });
 
         const value = yield registerFrameworkAwaitable(query.promise, owner, "query");
+
         return element(owner, "span", {}, [String(value)]);
       });
       return body as Promise<Node>;
@@ -391,6 +562,7 @@ test("async placement and required independent binding fail before the child bod
 
   const Inside = defineComponent((owner) => {
     const bind = createClient(owner).bind<{ read(): string }>();
+
     return asyncBoundary(
       owner,
       "wait",
@@ -526,4 +698,70 @@ test("query continuation uses the awaiting owner, and failures reach the nearest
   expect(target.textContent).toBe("loading");
 
   app.dispose();
+});
+
+test("removing a queried row preserves reset recovery for every remaining row", async () => {
+  const target = container();
+  const pending = [deferred<string>(), deferred<string>(), deferred<string>()];
+  let refreshing = false;
+  const requests: number[] = [];
+  const query = createQuery({
+    name: "async.rows",
+    key: (id: number) => `row/${id}`,
+    fetch: (id: number) => {
+      if (!refreshing) return Promise.resolve(String(id));
+
+      requests.push(id);
+
+      return pending[id]!.promise;
+    },
+  });
+  const contract = defineContract({ namespace: "async-rows", operations: { query } });
+  const graph = createGraph({ contract });
+  const ids = [0, 1, 2];
+
+  await Promise.all(ids.map((id) => graph.api.query(id).revalidate()));
+
+  let visible!: State<number[]>;
+  const Row = defineComponent<{ id: number }>((owner, props) =>
+    createContractApi(owner, graph, contract).query(props.id()).value(),
+  );
+  const App = defineComponent((owner) => {
+    visible = createClient(owner).state(ids);
+    return asyncBoundary(
+      owner,
+      "rows",
+      () => "loading",
+      (content) =>
+        region(content, "list", () => visible().map((id) => componentItem(Row, { id }, "row", id))),
+    );
+  });
+  const app = mount(target, App, {});
+
+  try {
+    await app.settled();
+    expect(target.textContent).toBe("012");
+
+    visible.set([1, 2]);
+    await app.settled();
+    expect(target.textContent).toBe("12");
+
+    refreshing = true;
+    const reset = graph.reset();
+
+    expect(target.textContent).toBe("loading");
+    pending[1]!.resolve("first");
+    await graph.api.query(1).ready;
+    await app.settled();
+    expect(target.textContent).toBe("loading");
+
+    pending[2]!.resolve("second");
+    await reset;
+    await app.settled();
+    expect(target.textContent).toBe("firstsecond");
+    expect(requests.sort()).toStrictEqual([1, 2]);
+  } finally {
+    app.dispose();
+    graph.dispose();
+  }
 });

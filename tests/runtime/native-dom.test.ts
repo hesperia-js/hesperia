@@ -24,6 +24,134 @@ function container(): Element {
   return window.document.body as unknown as Element;
 }
 
+test("ARIA values and native attribute aliases retain their DOM semantics", async () => {
+  const target = container();
+  const svgNamespace = "http://www.w3.org/2000/svg";
+  let pressed!: State<boolean | undefined>;
+  const App = defineComponent((owner) => {
+    pressed = createClient(owner).state<boolean | undefined>(false);
+
+    return [
+      element(owner, "button", {
+        "aria-pressed": dynamic(pressed),
+        "ARIA-hidden": true,
+        disabled: true,
+      }),
+      element(owner, "label", { htmlFor: "subject", className: "label" }),
+      element(owner, "output", { htmlFor: "subject" }),
+      element(owner, "div", { htmlFor: "subject" }),
+      element(
+        owner,
+        "svg",
+        { className: "graphic", htmlFor: "named", "aria-hidden": false },
+        [],
+        svgNamespace,
+      ),
+    ];
+  });
+  const app = mount(target, App, {});
+
+  try {
+    const button = target.querySelector("button")!;
+    const label = target.querySelector("label")!;
+    const output = target.querySelector("output")!;
+    const div = target.querySelector("div")!;
+    const svg = target.querySelector("svg")!;
+
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    expect(button.getAttribute("aria-hidden")).toBe("true");
+    expect(button.getAttribute("disabled")).toBe("");
+
+    pressed.set(true);
+
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+
+    pressed.set(undefined);
+
+    expect(button.hasAttribute("aria-pressed")).toBe(false);
+
+    expect(label.getAttribute("for")).toBe("subject");
+    expect(label.hasAttribute("htmlfor")).toBe(false);
+    expect(label.getAttribute("class")).toBe("label");
+    expect(output.getAttribute("for")).toBe("subject");
+    expect(div.getAttribute("for")).toBeNull();
+    expect(div.getAttribute("htmlfor")).toBe("subject");
+    expect(svg.namespaceURI).toBe(svgNamespace);
+    expect(svg.getAttribute("class")).toBe("graphic");
+    expect(svg.getAttribute("htmlFor")).toBe("named");
+    expect(svg.getAttribute("for")).toBeNull();
+    expect(svg.getAttribute("aria-hidden")).toBe("false");
+  } finally {
+    await app.dispose();
+  }
+});
+
+test("native textContent replaces DOM children without retiring their component owner", async () => {
+  const target = container();
+  let text!: State<string | null>;
+  let section!: HTMLElement;
+  let button!: HTMLButtonElement;
+  let releases = 0;
+  let clicks = 0;
+  const Child = defineComponent((owner) => {
+    owner.onRelease(() => {
+      releases++;
+    });
+
+    button = element(
+      owner,
+      "button",
+      {
+        "on:click": () => {
+          clicks++;
+        },
+      },
+      ["child"],
+    );
+
+    return button;
+  });
+  const App = defineComponent((owner) => {
+    text = createClient(owner).state<string | null>("prefix-");
+    section = element(owner, "section", { textContent: dynamic(text) }, [
+      component(owner, Child, {}, "text-content-child"),
+    ]);
+
+    return section;
+  });
+  const app = mount(target, App, {});
+
+  try {
+    expect(section.textContent).toBe("prefix-child");
+    expect(section.firstChild?.nodeValue).toBe("prefix-");
+    expect(section.querySelector("button")).toBe(button);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+
+    text.set("replacement");
+
+    expect(section.textContent).toBe("replacement");
+    expect(button.isConnected).toBe(false);
+    expect(releases).toBe(0);
+
+    button.click();
+
+    expect(clicks).toBe(1);
+
+    text.set(null);
+
+    expect(section.childNodes).toHaveLength(0);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+  } finally {
+    await app.dispose();
+  }
+
+  expect(releases).toBe(1);
+
+  button.click();
+
+  expect(clicks).toBe(1);
+});
+
 test("native event callbacks receive the element and are released with its owner", () => {
   const target = container();
   const errors: unknown[] = [];
@@ -73,6 +201,7 @@ test("dynamic native properties reset and ordinary attributes are removed", () =
   let input!: HTMLInputElement;
   const App = defineComponent((owner) => {
     const client = createClient(owner);
+
     value = client.state<string | undefined>("initial");
     checked = client.state<boolean | undefined>(true);
     title = client.state<string | undefined>("label");
@@ -117,6 +246,7 @@ test("unsafe bindings publish absence after external removal", async () => {
   const App = defineComponent((owner) => {
     const client = createClient(owner);
     const binding = client.unsafeBind<HTMLDivElement>();
+
     read = binding;
 
     client.effect(() => {
@@ -167,6 +297,7 @@ test("component bindings reject a duplicate live attachment", () => {
   );
   const App = defineComponent((owner) => {
     const binding = createClient(owner).bind<{ read(): string }>();
+
     return [
       component(owner, Child, { bind: binding }, "first"),
       component(owner, Child, { bind: binding }, "second"),
@@ -191,6 +322,7 @@ test("a component publication endpoint rejects writes after its owner is destroy
   );
   const App = defineComponent((owner) => {
     const binding = createClient(owner).bind<{ read(): string }>();
+
     return component(owner, Child, { bind: binding }, "child");
   });
 

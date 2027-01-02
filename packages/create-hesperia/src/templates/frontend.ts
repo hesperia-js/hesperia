@@ -5,6 +5,7 @@ export const frontendTemplate = [
   ["app.config.ts", "app.config.ts"],
   ["hesperia.config.ts", "hesperia.config.ts"],
   ["src/routes/+page.tsx", "src/routes/+page.tsx"],
+  ["src/routes/+route.ts", "src/routes/+route.ts"],
   ["src/routes/+loading.tsx", "src/routes/+loading.tsx"],
   ["src/styles.css", "src/styles.css"],
   ["src/styles.d.ts", "src/styles.d.ts"],

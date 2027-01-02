@@ -90,7 +90,25 @@ function matchSegments(
   if (segment.kind === "rest" || segment.kind === "optional-rest") {
     const allowEmpty = segment.kind === "optional-rest";
 
-    for (let end = path.length; end >= ui + (allowEmpty ? 0 : 1); end--) {
+    const next = pi + 1 < pattern.length ? pattern[pi + 1] : undefined;
+    let maxEnd = path.length;
+
+    if (!prefix) {
+      for (let index = pattern.length - 1; index > pi; index--) {
+        const suffix = pattern[index]!;
+
+        if (suffix.kind !== "static" && suffix.kind !== "param") break;
+
+        maxEnd--;
+
+        if (maxEnd < ui || (suffix.kind === "static" && suffix.value !== path[maxEnd])) return null;
+      }
+    }
+
+    for (let end = maxEnd; end >= ui + (allowEmpty ? 0 : 1); end--) {
+      if (next?.kind === "static" && (end < path.length ? next.value !== path[end] : !prefix))
+        continue;
+
       const captured = path.slice(ui, end);
       const result = matchSegments(
         pattern,
@@ -105,6 +123,12 @@ function matchSegments(
     }
 
     return null;
+  }
+
+  if (segment.kind === "optional" && !prefix && path.length > 0) {
+    const last = pattern[pattern.length - 1]!;
+
+    if (last.kind === "static" && last.value !== path[path.length - 1]) return null;
   }
 
   if (ui < path.length) {
@@ -135,6 +159,43 @@ export function matchNotFound(manifest: RouteManifest, url: URL): RouteMatch | n
   return matchManifest(manifest, url, true);
 }
 
+interface RouteVisit {
+  readonly node: RouteNode;
+  readonly parent: RouteVisit | null;
+}
+
+const defineRouteChainIndex = Object.defineProperty;
+
+function routeVisitChain(
+  leaf: RouteNode,
+  parent: RouteVisit | null | undefined,
+): readonly RouteNode[] | undefined {
+  if (parent === undefined) return undefined;
+
+  const selected: RouteVisit = { node: leaf, parent };
+  let length = 0;
+
+  for (let visit: RouteVisit | null = selected; visit; visit = visit.parent) length++;
+
+  const chain: RouteNode[] = [];
+  const descriptor = {
+    __proto__: null,
+    value: leaf,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  };
+
+  for (let visit: RouteVisit | null = selected; visit; visit = visit.parent) {
+    length--;
+    descriptor.value = visit.node;
+
+    defineRouteChainIndex(chain, length, descriptor);
+  }
+
+  return Object.freeze(chain);
+}
+
 function matchManifest(manifest: RouteManifest, url: URL, notFound: boolean): RouteMatch | null {
   const parts = url.pathname.split("/");
 
@@ -150,17 +211,22 @@ function matchManifest(manifest: RouteManifest, url: URL, notFound: boolean): Ro
     return null;
   }
 
-  const ancestors = new Map<RouteNode, readonly RouteNode[]>();
+  const ancestors = new Map<RouteNode, RouteVisit | null>();
 
-  const visit = (node: RouteNode, chain: readonly RouteNode[]) => {
-    const next = Object.freeze([...chain, node]);
+  const visit = (node: RouteNode, parent: RouteVisit | null) => {
+    ancestors.set(node, parent);
 
-    ancestors.set(node, next);
+    let current: RouteVisit | undefined;
 
-    for (const child of node.children) visit(child, next);
+    for (const child of node.children) {
+      // Leaves need only their stored parent; descendants share this exact visit.
+      current ??= { node, parent };
+
+      visit(child, current);
+    }
   };
 
-  visit(manifest.root, []);
+  visit(manifest.root, null);
 
   const candidates = notFound
     ? [...ancestors.keys()].filter((node) => node.files.notFound).sort(compareRoutes)
@@ -169,7 +235,8 @@ function matchManifest(manifest: RouteManifest, url: URL, notFound: boolean): Ro
   for (const leaf of candidates) {
     const params = matchSegments(leaf.segments, decoded, 0, 0, {}, notFound);
 
-    if (params) return Object.freeze({ leaf, chain: ancestors.get(leaf)!, params });
+    if (params)
+      return Object.freeze({ leaf, chain: routeVisitChain(leaf, ancestors.get(leaf))!, params });
   }
 
   return null;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { generatePageDeclarations, PAGE_DECLARATION_MARKER } from "@hesperia/compiler/tooling";
 import type { ProjectConfiguration } from "./configuration.ts";
@@ -51,15 +51,45 @@ export async function writeProjectTypes(
 
   const temporary = `${filename}.${randomUUID()}.tmp`;
 
-  try {
-    await writeFile(temporary, source, { flag: "wx" });
+  const handle = await open(temporary, "wx");
+  const failures: unknown[] = [];
+  let closed = false;
+  let renamed = false;
 
-    await rename(temporary, filename);
-  } finally {
-    await unlink(temporary).catch((error: unknown) => {
-      if (!isMissingFile(error)) throw error;
-    });
+  try {
+    await handle.writeFile(source);
+  } catch (error) {
+    failures.push(error);
   }
+
+  try {
+    await handle.close();
+    closed = true;
+  } catch (error) {
+    failures.push(error);
+  }
+
+  if (failures.length === 0) {
+    try {
+      await rename(temporary, filename);
+      renamed = true;
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  if (closed && !renamed) {
+    try {
+      await unlink(temporary);
+    } catch (error) {
+      if (!isMissingFile(error)) failures.push(error);
+    }
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Declaration write, close, or cleanup failed");
 
   return filename;
 }

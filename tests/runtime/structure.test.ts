@@ -7,6 +7,7 @@ import {
   element,
   mount,
   nativeItem,
+  Owner,
   region,
   text,
   type NativeFactory,
@@ -88,6 +89,7 @@ describe("structural ownership and recovery", () => {
     });
     const app = mount(target, App, {});
     const original = [...target.querySelectorAll("input")];
+
     original[0]!.value = "local state";
 
     rows.set([
@@ -131,6 +133,7 @@ describe("structural ownership and recovery", () => {
     const App = defineComponent((owner) => {
       attach = createClient(owner).state(false);
       const binding = createClient(owner).unsafeBind<{ read(): number }>();
+
       return region(owner, "child", () =>
         componentItem(
           Child,
@@ -171,6 +174,173 @@ describe("structural ownership and recovery", () => {
     expect(target.textContent).toBe("3");
 
     app.dispose();
+  });
+
+  test("disposing after a keyed clear joins each removed row once in removal order", async () => {
+    const target = container();
+    const errors: unknown[] = [];
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const list = Promise.withResolvers<void>();
+    const firstFailure = new Error("first row");
+    const secondFailure = new Error("second row");
+    let showRows!: State<boolean>;
+    let showList!: State<boolean>;
+    const Row = defineComponent<{ id: number }>(
+      (owner, props) => {
+        const pending = props.id() === 1 ? first : second;
+
+        createClient(owner).cleanup(() => pending.promise);
+
+        return String(props.id());
+      },
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const List = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      showRows = client.state(true);
+
+      client.cleanup(() => list.promise);
+
+      return region(owner, "rows", () =>
+        showRows() ? [1, 2].map((id) => componentItem(Row, { id }, "row", id)) : [],
+      );
+    });
+    const App = defineComponent((owner) => {
+      showList = createClient(owner).state(true);
+
+      return region(owner, "list", () => showList() && componentItem(List, {}, "list"));
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+    expect(target.textContent).toBe("12");
+
+    showRows.set(false);
+
+    expect(target.textContent).toBe("");
+
+    showList.set(false);
+
+    const disposal = app.dispose();
+    const result = disposal.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    list.resolve();
+    second.reject(secondFailure);
+
+    expect(await Promise.race([disposal, Promise.resolve("pending")])).toBe("pending");
+
+    first.reject(firstFailure);
+
+    const failure = await result;
+
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as AggregateError).errors).toStrictEqual([firstFailure, secondFailure]);
+    expect(errors.map((error) => (error as AggregateError).errors)).toStrictEqual([
+      [secondFailure],
+      [firstFailure],
+    ]);
+  });
+
+  test("each list joins only its pending rows before the root joins both lists", async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const failure = new Error("first list");
+    let left!: Owner;
+    let right!: Owner;
+    let leftRow!: Owner;
+    let rightRow!: Owner;
+    const App = defineComponent((owner) => {
+      left = new Owner(owner.context, owner, "left");
+      right = new Owner(owner.context, owner, "right");
+      leftRow = new Owner(owner.context, left, "row");
+      rightRow = new Owner(owner.context, right, "row");
+
+      leftRow.onCleanup(() => first.promise);
+      rightRow.onCleanup(() => second.promise);
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    await app.settled();
+
+    const removedLeft = leftRow.dispose();
+    const removedRight = rightRow.dispose();
+    const leftDone = left.dispose();
+    const rightDone = right.dispose();
+    const closed = app.dispose();
+
+    second.resolve();
+
+    await Promise.all([removedRight, rightDone]);
+
+    expect(await Promise.race([leftDone, closed, Promise.resolve("pending")])).toBe("pending");
+
+    first.reject(failure);
+
+    for (const result of await Promise.allSettled([removedLeft, leftDone, closed])) {
+      expect(result.status).toBe("rejected");
+
+      if (result.status === "rejected") {
+        expect(result.reason).toBeInstanceOf(AggregateError);
+        expect(result.reason.errors).toStrictEqual([failure]);
+      }
+    }
+  });
+
+  test("a destination joins a pending row moved during cleanup", async () => {
+    const gate = Promise.withResolvers<void>();
+    const failure = new Error("moved row");
+    let row!: Owner;
+    let destination!: Owner;
+    const App = defineComponent((owner) => {
+      const list = new Owner(owner.context, owner, "list");
+
+      row = new Owner(owner.context, list, "row");
+      destination = new Owner(owner.context, list, "destination");
+
+      row.onCleanup(() => {
+        list.suspend();
+        list.resume();
+        row.suspend();
+        row.reparent(destination);
+
+        return gate.promise;
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    await app.settled();
+
+    const removal = row.dispose();
+
+    expect(row.parent).toBe(destination);
+
+    const joined = destination.dispose();
+    const state = await Promise.race([joined, Promise.resolve("pending")]);
+
+    gate.reject(failure);
+
+    const outcomes = await Promise.allSettled([removal, joined]);
+
+    await app.dispose();
+
+    expect(state).toBe("pending");
+
+    for (const outcome of outcomes) {
+      expect(outcome.status).toBe("rejected");
+
+      if (outcome.status === "rejected") {
+        expect(outcome.reason).toBeInstanceOf(AggregateError);
+        expect(outcome.reason.errors).toStrictEqual([failure]);
+      }
+    }
   });
 
   test("a rejected later list body cleans up earlier staged children without retrying either body", () => {
@@ -249,6 +419,7 @@ describe("structural ownership and recovery", () => {
     );
     const App = defineComponent((owner) => {
       const client = createClient(owner);
+
       selected = client.state(false);
       first = client.unsafeBind();
       second = client.unsafeBind();
@@ -481,6 +652,7 @@ describe("structural ownership and recovery", () => {
       incoming = createClient(owner).state({ value: 1, required: 2 });
       return region(owner, "conditional", () => {
         const values = incoming();
+
         return componentItem(
           Row,
           values as { value?: number; required: number },
@@ -518,6 +690,7 @@ describe("structural ownership and recovery", () => {
     const Row = defineComponent<{ value: number }>(
       (owner, props) => {
         const client = createClient(owner);
+
         bodyProps = props;
         local = client.state(10);
 
@@ -537,6 +710,7 @@ describe("structural ownership and recovery", () => {
       update = createClient(owner).state(1);
       return region(owner, "row", () => {
         const value = update();
+
         return componentItem(
           Row,
           {
@@ -641,8 +815,10 @@ describe("structural ownership and recovery", () => {
     });
     const App = defineComponent((owner) => {
       const client = createClient(owner);
+
       choose = client.state(true);
       const bind = client.bind<{ name(): string }>();
+
       readBinding = bind;
 
       client.effect(() => {

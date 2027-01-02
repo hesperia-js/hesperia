@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { bootstrapApplication } from "../../packages/hesperia/src/runtime/application.ts";
+import { createClient } from "../../packages/hesperia/src/client.ts";
 import { defineComponent } from "../../packages/hesperia/src/runtime/components.ts";
 import { element, text, type Rendered } from "../../packages/hesperia/src/runtime/dom.ts";
 import { Router } from "../../packages/hesperia/src/routing/navigation.ts";
@@ -222,6 +223,7 @@ function createHistoryDriver(window: globalThis.Window) {
 
     releaseMove() {
       const release = heldMove;
+
       heldMove = undefined;
 
       release?.();
@@ -281,6 +283,7 @@ function createHarness(window = createWindow(), mountPath = "/") {
             throw onePreparationFailure;
 
           const main = window.document.createElement("main");
+
           main.textContent = url.pathname;
           return {
             owners: [],
@@ -333,6 +336,7 @@ function createHarness(window = createWindow(), mountPath = "/") {
 
     releaseSettlement() {
       const release = releaseSettlement;
+
       releaseSettlement = undefined;
 
       release?.();
@@ -438,6 +442,54 @@ test("fallback document navigations delegate to the browser and keep their promi
   }
 });
 
+test("native entry bounds use the native receiver and follow its live values", () => {
+  const window = createWindow();
+  const native = installNativeNavigation(window, () => {
+    throw new Error("reload was not expected");
+  });
+  let back = true;
+  let forward = false;
+  const reads: string[] = [];
+
+  Object.defineProperties(native, {
+    canGoBack: {
+      get(this: Navigation) {
+        expect(this).toBe(native);
+
+        reads.push("back");
+
+        return back;
+      },
+    },
+    canGoForward: {
+      get(this: Navigation) {
+        expect(this).toBe(native);
+
+        reads.push("forward");
+
+        return forward;
+      },
+    },
+  });
+
+  const reservation = reserveNavigation(window, "/");
+
+  try {
+    const navigation = reservation.facade;
+
+    expect(navigation.currentEntry).toBe(native.currentEntry);
+    expect([navigation.canGoBack, navigation.canGoForward]).toStrictEqual([true, false]);
+
+    back = false;
+    forward = true;
+
+    expect([navigation.canGoBack, navigation.canGoForward]).toStrictEqual([false, true]);
+    expect(reads).toStrictEqual(["back", "forward", "back", "forward"]);
+  } finally {
+    reservation.release();
+  }
+});
+
 test("native cross-origin navigation keeps the native Navigation result", async () => {
   const window = createWindow("https://example.test/app/one");
   const assigned: string[] = [];
@@ -511,6 +563,7 @@ test("History fallback exposes stable entries, follows traversals, and waits for
     history: "replace",
     state: { page: "one-replaced" },
   });
+
   await replacement.finished;
   const oneReplaced = harness.reservation.facade.currentEntry!;
 
@@ -535,6 +588,7 @@ test("History fallback exposes stable entries, follows traversals, and waits for
   const twoNavigation = harness.reservation.facade.navigate("/two", {
     state: { page: "two" },
   });
+
   await twoNavigation.finished;
   const two = harness.reservation.facade.currentEntry!;
   let prunedTwoPropertyDisposals = 0;
@@ -612,6 +666,7 @@ test("History fallback exposes stable entries, follows traversals, and waits for
   const replacementAfterBack = harness.reservation.facade.navigate("/three", {
     state: { page: "three" },
   });
+
   await replacementAfterBack.finished;
 
   expect(two.index).toBe(-1);
@@ -660,6 +715,206 @@ test("History fallback rejects a denied Back after the adapter restores the curr
   expect(harness.window.document.querySelector("main")?.textContent).toBe("/two");
 
   harness.dispose();
+});
+
+test("fallback history exposes the new bounds during traversal and branch disposal", async () => {
+  const harness = createHarness();
+  const navigation = harness.reservation.facade;
+  const flags = () => [navigation.canGoBack, navigation.canGoForward];
+
+  await harness.start();
+
+  expect(flags()).toStrictEqual([false, false]);
+
+  const first = navigation.currentEntry!;
+
+  for (const path of ["/two", "/three", "/four"]) {
+    harness.window.history.pushState(null, "", path);
+  }
+
+  expect(flags()).toStrictEqual([true, false]);
+
+  const last = navigation.currentEntry!;
+  const disposed: boolean[][] = [];
+
+  last.addEventListener("dispose", () => disposed.push(flags()));
+
+  await navigation.back().finished;
+
+  expect(flags()).toStrictEqual([true, true]);
+
+  await navigation.traverseTo(first.key).finished;
+
+  expect(flags()).toStrictEqual([false, true]);
+
+  harness.window.history.replaceState(null, "", "/replacement");
+
+  expect(flags()).toStrictEqual([false, true]);
+
+  harness.window.history.pushState(null, "", "/branch");
+
+  expect(disposed).toStrictEqual([[true, false]]);
+
+  expect(navigation.entries().map((entry) => entry.index)).toStrictEqual([0, 1]);
+
+  expect(flags()).toStrictEqual([true, false]);
+
+  harness.dispose();
+});
+
+test("fallback re-adopts sparse and duplicate physical positions before branching", async () => {
+  const harness = createHarness();
+  const navigation = harness.reservation.facade;
+
+  try {
+    await harness.start();
+
+    const first = navigation.currentEntry!;
+
+    harness.window.history.pushState(null, "", "/two");
+    harness.window.history.pushState(null, "", "/three");
+
+    const current = navigation.currentEntry!;
+    const physical = nativeHistoryState(harness.window);
+
+    if (!physical || typeof physical !== "object" || !("__hesperiaHistory" in physical))
+      throw new Error("Expected a tracked physical History entry");
+
+    const metadata = physical.__hesperiaHistory;
+
+    if (!metadata || typeof metadata !== "object")
+      throw new Error("Expected tracked History metadata");
+
+    const nativeReplace = Object.getPrototypeOf(harness.window.history)
+      .replaceState as History["replaceState"];
+    const restorePosition = (position: number) => {
+      Reflect.apply(nativeReplace, harness.window.history, [
+        { ...physical, __hesperiaHistory: { ...metadata, position } },
+        "",
+        harness.window.location.href,
+      ]);
+
+      harness.reservation.setHistoryTracker(harness.history);
+    };
+
+    restorePosition(4);
+
+    expect(navigation.currentEntry).toBe(current);
+    expect(current.index).toBe(4);
+    expect(navigation.canGoBack).toBe(true);
+    expect(navigation.canGoForward).toBe(false);
+
+    const missing = navigation.back();
+
+    await Promise.all([
+      expect(missing.committed).rejects.toMatchObject({ name: "InvalidStateError" }),
+      expect(missing.finished).rejects.toMatchObject({ name: "InvalidStateError" }),
+    ]);
+
+    restorePosition(0);
+
+    expect(navigation.currentEntry).toBe(current);
+    expect(first.index).toBe(0);
+    expect(current.index).toBe(0);
+    expect(navigation.canGoBack).toBe(false);
+    expect(navigation.canGoForward).toBe(true);
+
+    harness.window.history.pushState(null, "", "/branch");
+
+    expect(navigation.entries().map((entry) => entry.index)).toStrictEqual([0, 0, 1]);
+    expect(navigation.canGoBack).toBe(true);
+    expect(navigation.canGoForward).toBe(false);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("fallback publishes bounds before reentrant current and disposal listeners", async () => {
+  const harness = createHarness();
+  const navigation = harness.reservation.facade;
+
+  try {
+    await harness.start();
+
+    harness.window.history.pushState(null, "", "/two");
+    harness.window.history.pushState(null, "", "/three");
+
+    const pruned = navigation.currentEntry!;
+
+    await navigation.back().finished;
+
+    const beforeBranch = navigation.currentEntry;
+
+    if (!beforeBranch) throw new Error("Expected a current entry before branching");
+
+    const events: unknown[] = [];
+    const currentEvents: NavigationCurrentEntryChangeEvent[] = [];
+    const previousEntries: NavigationHistoryEntry[] = [];
+    const published: { branchEntry?: NavigationHistoryEntry } = {};
+    let disposedEvent: Event | undefined;
+
+    navigation.addEventListener("currententrychange", (event) => {
+      const change = event as NavigationCurrentEntryChangeEvent;
+
+      currentEvents.push(change);
+      previousEntries.push(change.from);
+
+      if (currentEvents.length === 1) {
+        const entry = navigation.currentEntry;
+
+        if (!entry) throw new Error("Expected a current entry during branch publication");
+
+        published.branchEntry = entry;
+      }
+
+      events.push([
+        "current",
+        navigation.currentEntry?.url,
+        navigation.canGoBack,
+        navigation.canGoForward,
+      ]);
+    });
+
+    pruned.addEventListener("dispose", (event) => {
+      disposedEvent = event;
+
+      events.push(["dispose", pruned.index, navigation.canGoBack, navigation.canGoForward]);
+      harness.window.history.pushState(null, "", "/nested");
+    });
+
+    harness.window.history.pushState(null, "", "/branch");
+
+    expect(events).toStrictEqual([
+      ["current", "https://example.test/branch", true, false],
+      ["dispose", -1, true, false],
+      ["current", "https://example.test/nested", true, false],
+    ]);
+
+    expect(currentEvents).toHaveLength(2);
+    expect(currentEvents[0]).not.toBe(currentEvents[1]);
+    expect(currentEvents[0]?.navigationType).toBe("push");
+    expect(currentEvents[1]?.navigationType).toBe("push");
+    const branchEntry = published.branchEntry;
+
+    if (!branchEntry) throw new Error("Expected an observed branch entry");
+
+    expect(previousEntries[0]).toBe(beforeBranch);
+    expect(previousEntries[1]).toBe(branchEntry);
+    expect(disposedEvent?.target).toBe(pruned);
+    expect(disposedEvent).not.toBe(currentEvents[0]);
+    expect(disposedEvent).not.toBe(currentEvents[1]);
+
+    expect(navigation.entries().map((entry) => entry.url)).toStrictEqual([
+      "https://example.test/one",
+      "https://example.test/two",
+      "https://example.test/branch",
+      "https://example.test/nested",
+    ]);
+    expect(navigation.canGoBack).toBe(true);
+    expect(navigation.canGoForward).toBe(false);
+  } finally {
+    harness.dispose();
+  }
 });
 
 test("fallback tracks direct History writes made after reservation", async () => {
@@ -746,6 +1001,7 @@ test("fallback exact unchanged-fragment navigation keeps the page and skips rout
 
   harness.reservation.facade.addEventListener("navigate", (event) => {
     const navigate = event as NavigateEvent;
+
     observed = {
       sameDocument: navigate.destination.sameDocument,
       hashChange: navigate.hashChange,
@@ -964,6 +1220,7 @@ test("development hard reload acknowledges only a synchronous identity-matched n
   let nativeEvent: NavigateEvent | undefined;
   let intercepted = false;
   let navigation!: EventTarget & Navigation;
+
   navigation = installNativeNavigation(window, (options) => {
     reloadCalls++;
     reloadInfo = options?.info;
@@ -974,6 +1231,7 @@ test("development hard reload acknowledges only a synchronous identity-matched n
     navigation.dispatchEvent(nativeEvent);
 
     const entry = navigation.currentEntry!;
+
     return { committed: Promise.resolve(entry), finished: Promise.resolve(entry) };
   });
   const reservation = reserveNavigation(window);
@@ -1012,10 +1270,12 @@ test("development hard reload does not acknowledge a missing synchronous native 
   let delayedInfo: unknown;
   let intercepted = false;
   let navigation!: EventTarget & Navigation;
+
   navigation = installNativeNavigation(window, (options) => {
     reloadCalls++;
     delayedInfo = options?.info;
     const entry = navigation.currentEntry!;
+
     return { committed: Promise.resolve(entry), finished: Promise.resolve(entry) };
   });
   const reservation = reserveNavigation(window);
@@ -1148,6 +1408,7 @@ test("fallback preserves nested structured-clone boundaries for History and Navi
   expect(harness.window.history.state).toStrictEqual({ nested: { owner: "classic" } });
 
   const navigationInput = { nested: { owner: "navigation" } };
+
   await harness.reservation.facade.navigate("/two", { state: navigationInput }).finished;
   navigationInput.nested.owner = "mutated input";
   const entry = harness.reservation.facade.currentEntry!;
@@ -1338,6 +1599,7 @@ test("fallback scroll is available only after interception commits and only once
   );
 
   const result = navigation.navigate("/two");
+
   await result.committed;
 
   expect(() => issued.scroll()).not.toThrow();
@@ -1359,6 +1621,7 @@ test("fallback traversal rejects a precommit redirect with InvalidStateError", a
   await harness.start();
 
   const navigation = harness.reservation.facade;
+
   await navigation.navigate("/two").finished;
 
   navigation.addEventListener(
@@ -1619,5 +1882,160 @@ test("one compiled filesystem table starts and navigates correctly under two hos
     } finally {
       app.dispose();
     }
+  }
+});
+
+test("routed disposal closes navigation before cleanup and joins its rejection", async () => {
+  const window = createWindow();
+
+  window.document.documentElement.remove();
+  const cleanupFailure = new Error("route cleanup failed");
+  let rejectCleanup!: (reason: unknown) => void;
+  const pending = new Promise<void>((_resolve, reject) => {
+    rejectCleanup = reject;
+  });
+  let facade!: NonNullable<ReturnType<typeof navigationReservationFor>>["facade"];
+  let navigationError: unknown;
+  let link!: HTMLAnchorElement;
+  let click!: MouseEvent;
+  let cleanupCalls = 0;
+  const page = defineComponent((owner) => {
+    createClient(owner).cleanup(() => {
+      cleanupCalls++;
+
+      try {
+        facade.navigate("/again");
+      } catch (error) {
+        navigationError = error;
+      }
+
+      link.dispatchEvent(click);
+      return pending;
+    });
+    return element(owner, "main", {}, ["ready"]);
+  });
+  const root: RouteTableNode = {
+    id: "root",
+    pattern: "/",
+    segments: [],
+    files: { page: { filename: "/routes/+page.tsx", load: async () => page } },
+    children: [],
+  };
+  const shell = defineComponent<{ children: Rendered }>((owner, props) =>
+    element(owner, "html", {}, [
+      element(owner, "head", {}, []),
+      element(owner, "body", {}, [props.children()]),
+    ]),
+  );
+  const app = await bootstrapApplication(window, {
+    configuration: () => ({}),
+    shell: () => shell,
+    routes: () => ({ version: 1, root, routes: [root] }),
+  });
+
+  facade = navigationReservationFor(window)!.facade;
+  link = window.document.createElement("a");
+  link.href = "/again";
+  window.document.body.appendChild(link);
+  const MouseEventConstructor = (window as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent;
+
+  click = new MouseEventConstructor("click", { bubbles: true, cancelable: true, button: 0 });
+
+  const disposal = app.dispose();
+  const outcome = disposal.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+  expect(app.dispose()).toBe(disposal);
+  expect(cleanupCalls).toBe(1);
+  expect(navigationError).toMatchObject({ kind: "navigation-inactive" });
+  expect(click.defaultPrevented).toBe(false);
+
+  rejectCleanup(cleanupFailure);
+  const failure = await outcome;
+
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect((failure as AggregateError).errors).toStrictEqual([cleanupFailure]);
+  expect(cleanupCalls).toBe(1);
+});
+
+test("routed disposal joins cleanup of a pending route canceled during admission close", async () => {
+  const window = createWindow();
+
+  window.document.documentElement.remove();
+  const failure = new Error("pending route cleanup failed");
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  let releasePage!: () => void;
+  const pendingPage = new Promise<void>((resolve) => {
+    releasePage = resolve;
+  });
+  let cleanupCalls = 0;
+  const home = defineComponent((owner) => element(owner, "main", {}, ["home"]));
+  const next = defineComponent(
+    async (owner) => {
+      createClient(owner).cleanup(() => {
+        cleanupCalls++;
+        throw failure;
+      });
+      notifyStarted();
+      await pendingPage;
+      return element(owner, "main", {}, ["next"]);
+    },
+    { async: true },
+  );
+  const loading = defineComponent((owner) => element(owner, "span", {}, ["loading"]));
+  const child: RouteTableNode = {
+    id: "next",
+    pattern: "/next",
+    segments: [{ kind: "static", value: "next" }],
+    files: {
+      page: { filename: "/routes/next/+page.tsx", load: async () => next },
+      loading: { filename: "/routes/next/+loading.tsx", load: async () => loading },
+    },
+    children: [],
+  };
+  const root: RouteTableNode = {
+    id: "root",
+    pattern: "/",
+    segments: [],
+    files: { page: { filename: "/routes/+page.tsx", load: async () => home } },
+    children: [child],
+  };
+  const shell = defineComponent<{ children: Rendered }>((owner, props) =>
+    element(owner, "html", {}, [
+      element(owner, "head", {}, []),
+      element(owner, "body", {}, [props.children()]),
+    ]),
+  );
+  const app = await bootstrapApplication(window, {
+    configuration: () => ({}),
+    shell: () => shell,
+    routes: () => ({ version: 1, root, routes: [root, child] }),
+  });
+  const navigation = navigationReservationFor(window)!.facade.navigate("/next");
+
+  void navigation.committed.catch(() => undefined);
+  void navigation.finished.catch(() => undefined);
+
+  try {
+    await started;
+    const disposal = app.dispose();
+    const outcome = disposal.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const result = await outcome;
+
+    expect(result).toBeInstanceOf(AggregateError);
+    expect((result as AggregateError).errors).toStrictEqual([failure]);
+    expect(cleanupCalls).toBe(1);
+    expect(app.dispose()).toBe(disposal);
+  } finally {
+    releasePage();
+    await navigation.finished.catch(() => undefined);
   }
 });

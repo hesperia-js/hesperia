@@ -7,6 +7,12 @@ outputs:
   code-version:
     description: "Actual stable VS Code version selected from Microsoft's update metadata."
     value: ${{ steps.metadata.outputs.version }}
+  code-commit:
+    description: "Actual VS Code product commit selected from Microsoft's update metadata."
+    value: ${{ steps.metadata.outputs.commit }}
+  code-sha256:
+    description: "SHA-256 of the official VS Code archive verified by this action."
+    value: ${{ steps.metadata.outputs.sha256 }}
 runs:
   using: composite
   steps:
@@ -73,8 +79,20 @@ runs:
         CODE_SHA256: ${{ steps.metadata.outputs.sha256 }}
         CODE_URL: ${{ steps.metadata.outputs.url }}
       run: |
-        sudo apt-get update
-        sudo apt-get install --yes python3 xvfb strace
+        set -euo pipefail
+        source scripts/ci/runner-apt.sh
+
+        install_editor_dependencies() {
+          sudo apt-get update
+          sudo apt-get install --yes python3 xvfb strace
+        }
+
+        if runner_has_microsoft_feed; then
+          without_runner_microsoft_feed install_editor_dependencies
+        else
+          install_editor_dependencies
+        fi
+
         code_deb="$RUNNER_TEMP/code_${CODE_VERSION}_amd64.deb"
         curl --fail --silent --show-error --location \
           --output "$code_deb" \

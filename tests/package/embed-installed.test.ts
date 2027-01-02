@@ -1,3 +1,4 @@
+import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
@@ -166,12 +167,18 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       await writeFile(
         join(directory, "hesperia.config.json"),
-        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed} }\n`,
+        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed}, ` +
+          '"target": { "version": 1, "runtime": "browser", "profile": "static" } }\n',
       );
 
       await copyFile(
         join(applicationFixture, "src/routes/+page.tsx"),
         join(directory, "src/routes/+page.tsx"),
+      );
+
+      await copyFile(
+        join(applicationFixture, "src/routes/+route.ts"),
+        join(directory, "src/routes/+route.ts"),
       );
 
       const manifestPath = join(directory, "package.json");
@@ -271,7 +278,7 @@ export function Invalid() {
       }
 
       for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-        const browser = await engine.launch();
+        const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
         try {
           const page = await browser.newPage();
@@ -294,7 +301,10 @@ export function Invalid() {
             "Primary frame",
           );
 
-          const initialFrame = page.frame({ name: "primary" });
+          const initialElement = await page.locator('iframe[name="primary"]').elementHandle();
+          const initialFrame = await initialElement.contentFrame();
+
+          await initialElement.dispose();
 
           if (!initialFrame) throw new Error("The primary Embed browsing context was not found");
 

@@ -1,4 +1,4 @@
-import { relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { parseSync } from "oxc-parser";
 import type { CompileResult, ModuleResolver, ProjectCompilation } from "@hesperia/compiler/tooling";
 import type { BundledCssRoot } from "./css-bundling.ts";
@@ -93,6 +93,7 @@ export function buildStyleTopology(
       const separator = style.owner.id.lastIndexOf("#");
       const filename = style.owner.id.slice(0, separator);
       const name = style.owner.id.slice(separator + 1);
+
       ownerFilename = filename;
 
       ownerIds =
@@ -105,6 +106,7 @@ export function buildStyleTopology(
       const shell = [...compilation.modules].find(([filename]) => filename.endsWith("app.tsx"));
 
       const filename = shell?.[0];
+
       ownerFilename = filename;
       const rootName = shell && defaultExportName(shell[1]);
 
@@ -160,46 +162,74 @@ export function buildStyleTopology(
     }
   }
 
+  const bridgeSources = new Map<string, ModuleResolver["capturedSources"][number]>();
+  let captured: ReadonlyMap<string, ModuleResolver["capturedSources"][number]> | undefined;
+
+  const styleSource = (filename: string, digest: string): string | undefined => {
+    const canonical = key(filename);
+    const transformed = sourceNames.get(canonical);
+
+    if (transformed) return transformed;
+
+    const projectPath = relative(root, filename);
+    const components = projectPath.split(sep);
+
+    if (
+      !/\.mjs$/iu.test(filename) ||
+      isAbsolute(projectPath) ||
+      components[0] === ".." ||
+      components.some((part) => part.toLowerCase() === "node_modules")
+    )
+      return undefined;
+
+    captured ??= new Map(resolution.capturedSources.map((row) => [key(row.filename), row]));
+
+    const bytes = captured.get(canonical);
+
+    if (!bytes || bytes.digest !== digest)
+      throw new TypeError(`Missing captured stylesheet bridge source: ${filename}`);
+
+    bridgeSources.set(canonical, bytes);
+    return bytes.filename;
+  };
+
   for (const [filename, source] of sources) {
-    const parsed = parseSync(filename, source.current, {
-      lang: filename.endsWith(".tsx") ? "tsx" : "ts",
-      astType: "ts",
-      range: true,
-      sourceType: "module",
-    });
-
-    for (const node of parsed.program.body as readonly {
-      readonly type: string;
-      readonly start: number;
-      readonly importKind?: string;
-      readonly exportKind?: string;
-      readonly source?: { readonly value?: unknown };
-    }[]) {
-      if (
-        node.type !== "ImportDeclaration" &&
-        node.type !== "ExportNamedDeclaration" &&
-        node.type !== "ExportAllDeclaration"
-      )
-        continue;
-
-      if (node.importKind === "type" || node.exportKind === "type") continue;
-
-      const specifier = node.source?.value;
-
-      if (typeof specifier !== "string") continue;
-
+    for (const { position, specifier } of staticStyleImports(filename, source.current, false)) {
       const target = resolution.resolve(filename, specifier);
 
       if (target.kind !== "resolved") continue;
 
-      const actual = sourceNames.get(key(target.filename));
+      const actual = styleSource(target.filename, target.digest);
 
       if (actual)
         add(filename, {
           kind: "module",
           filename: actual,
-          position: authoredOffset(filename, node.start),
+          position: authoredOffset(filename, position),
         });
+    }
+  }
+
+  for (const bridge of bridgeSources.values()) {
+    for (const { position, specifier } of staticStyleImports(
+      bridge.filename,
+      bridge.source,
+      true,
+    )) {
+      const target = resolution.capturedResolution(bridge.filename, specifier);
+
+      if (target?.kind !== "resolved")
+        throw new TypeError(
+          "Missing captured stylesheet bridge request: " + bridge.filename + " → " + specifier,
+        );
+
+      const actual = styleSource(target.filename, target.digest);
+
+      if (actual) add(bridge.filename, { kind: "module", filename: actual, position });
+      else if (target.filename.endsWith(".css"))
+        throw new TypeError(
+          "A captured stylesheet bridge has no prepared owner for " + target.filename,
+        );
     }
   }
 
@@ -270,6 +300,53 @@ export function buildStyleTopology(
   };
 }
 
+function staticStyleImports(filename: string, source: string, bridge: boolean) {
+  const parsed = parseSync(filename, source, {
+    lang: bridge ? "js" : filename.endsWith(".tsx") ? "tsx" : "ts",
+    astType: bridge ? "js" : "ts",
+    range: true,
+    sourceType: "module",
+  });
+
+  if (bridge && parsed.errors.length)
+    throw new TypeError(`Invalid captured stylesheet bridge source: ${filename}`);
+
+  const imports: { position: number; specifier: string }[] = [];
+
+  for (const node of parsed.program.body as readonly {
+    readonly type: string;
+    readonly start: number;
+    readonly importKind?: string;
+    readonly exportKind?: string;
+    readonly phase?: string | null;
+    readonly attributes?: readonly unknown[];
+    readonly source?: { readonly value?: unknown } | null;
+  }[]) {
+    if (
+      node.type !== "ImportDeclaration" &&
+      node.type !== "ExportNamedDeclaration" &&
+      node.type !== "ExportAllDeclaration"
+    )
+      continue;
+
+    if (node.importKind === "type" || node.exportKind === "type") continue;
+    if (bridge && node.phase === "defer") continue;
+
+    const specifier = node.source?.value;
+
+    if (typeof specifier !== "string") continue;
+
+    if (bridge && (node.phase || node.attributes?.length))
+      throw new TypeError(
+        `Unsupported captured stylesheet bridge request: ${filename} → ${specifier}`,
+      );
+
+    imports.push({ position: node.start, specifier });
+  }
+
+  return imports;
+}
+
 function defaultExportName(module: CompileResult): string | undefined {
   for (const item of module.ir.body) {
     if (item.kind !== "export" || item.exportKind !== "default") continue;
@@ -284,5 +361,6 @@ function defaultExportName(module: CompileResult): string | undefined {
 
 function key(filename: string): string {
   const normalized = resolve(filename).replaceAll("\\", "/");
+
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }

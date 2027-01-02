@@ -165,6 +165,34 @@ test("keeps constrained generic properties and rejects open index contracts", as
   expect(result.diagnostics[0]?.message).toContain("named properties");
 });
 
+test("runtime prop contracts skip an erased TypeScript receiver", async () => {
+  const source = `
+    import type { Component } from "hesperia";
+    type Named = Component.Props<{ label: string }>;
+    type Indexed = Component.Props<Record<string, string>>;
+    function ReceiverOnly(this: Indexed) { return null; }
+    function Card(this: void, props: Named) { return <span>{props.label()}</span>; }
+    const Render = function (this: void, input: Named) { return input.label(); };
+    function Ordinary(thisValue: Named) { return thisValue.label(); }
+    function Invalid(this: void, values: Indexed) { return null; }
+  `;
+  const result = await analyze(source);
+
+  expect(Object.keys(result.byParameterStart)).toHaveLength(3);
+
+  for (const name of ["props", "input", "thisValue"]) {
+    const start = source.indexOf(`${name}: Named`);
+
+    expect(result.byParameterStart[String(start)]?.props).toStrictEqual({
+      label: { kind: "value", optional: false },
+    });
+  }
+
+  expect(result.diagnostics).toHaveLength(1);
+  expect(result.diagnostics[0]?.code).toBe("HES-PROPS");
+  expect(result.diagnostics[0]?.span?.start).toBe(source.indexOf("values: Indexed"));
+});
+
 test("does not claim untyped functions as component prop contracts", async () => {
   const result = await analyze("function helper(value: string) { return value; }");
 

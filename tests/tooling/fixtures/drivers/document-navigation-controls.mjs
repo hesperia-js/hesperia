@@ -1,3 +1,4 @@
+import { browserLaunchOptions } from "../../../support/browser-launch.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -57,7 +58,7 @@ const failures = [];
 
 try {
   for (const engine of [chromium, firefox, webkit]) {
-    const browser = await engine.launch();
+    const browser = await engine.launch(browserLaunchOptions(engine.name()));
     let completed = 0;
 
     try {
@@ -159,6 +160,9 @@ try {
             bodyResponse.end(bodySuffix);
           } else {
             await scriptRequest;
+            await parserHeld;
+
+            assert.ok(parserResponse);
 
             const documentRequest = await documentFinished;
             const documentResponse = await documentRequest.response();
@@ -179,6 +183,9 @@ try {
                 responseEnd: navigation.responseEnd,
                 bytes: navigation.decodedBodySize,
                 dcl: navigation.domContentLoadedEventStart,
+                readyState: document.readyState,
+                documentURL: location.href,
+                bodyPresent: document.body !== null,
               };
             });
 
@@ -187,11 +194,10 @@ try {
               detail: { ...beforeRelease, finished, responseBodyBytes: documentBody.length },
             });
 
-            assert.equal(beforeRelease.dcl, 0);
-
-            await parserHeld;
-
-            assert.ok(parserResponse);
+            assert.equal(parserResponse.writableEnded, false);
+            assert.equal(beforeRelease.documentURL, targetURL);
+            assert.equal(beforeRelease.readyState, "loading");
+            assert.equal(beforeRelease.bodyPresent, false);
 
             await page.waitForFunction((now) => performance.now() > now, beforeRelease.now, {
               timeout: 5000,

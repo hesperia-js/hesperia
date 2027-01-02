@@ -120,3 +120,33 @@ export function App() {
     await project.dispose();
   }
 });
+
+test("post-fix installed fixture resolves its local props and a separate importer resolves across files", async () => {
+  const source = await Bun.file(
+    new URL(
+      "../../editors/vscode/tests/fixtures/installed-eslint-cold/page.after.tsx",
+      import.meta.url,
+    ),
+  ).text();
+  const filename = "definition-page.tsx";
+  const importer = "definition-importer.tsx";
+  const importingSource = 'import Page from "./definition-page.tsx";\nexport const render = Page;';
+  const project = await EditorProject.create([
+    { filename, source },
+    { filename: importer, source: importingSource },
+  ]);
+
+  try {
+    const [local] = await project.definitions(filename, source.lastIndexOf("props.label") + 1);
+
+    expect(local?.filename.replaceAll("\\", "/")).toEndWith("/definition-page.tsx");
+    expect(source.slice(local!.start, local!.end)).toBe("props");
+
+    const [external] = await project.definitions(importer, importingSource.lastIndexOf("Page") + 1);
+
+    expect(external?.filename.replaceAll("\\", "/")).toEndWith("/definition-page.tsx");
+    expect(external?.filename.replaceAll("\\", "/")).not.toEndWith("/definition-importer.tsx");
+  } finally {
+    await project.dispose();
+  }
+});

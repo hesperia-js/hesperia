@@ -63,6 +63,114 @@ test("route declarations follow the current snapshot without rewriting unchanged
   expect((await readdir(root)).filter((name) => name.endsWith(".tmp"))).toStrictEqual([]);
 });
 
+test("a declaration temporary collision preserves the existing file", async () => {
+  const root = await project();
+  const uuid = "00000000-0000-4000-8000-000000000000";
+  const temporary = join(root, "hesperia.d.ts." + uuid + ".tmp");
+  const foreign = "another writer owns this temporary file\n";
+
+  await writeFile(temporary, foreign);
+
+  const script = [
+    'import assert from "node:assert/strict";',
+    'import crypto from "node:crypto";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'import { pathToFileURL } from "node:url";',
+    "const [modulePath, root, uuid, path] = process.argv.slice(1);",
+    "crypto.randomUUID = () => uuid;",
+    "syncBuiltinESMExports();",
+    'const builtin = await import("node:crypto");',
+    "assert.equal(builtin.randomUUID(), uuid);",
+    "const { writeProjectTypes } = await import(pathToFileURL(modulePath).href);",
+    'await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST", path });',
+  ].join("\n");
+  const child = Bun.spawn(
+    [
+      "node",
+      "--input-type=module",
+      "--eval",
+      script,
+      resolve("packages/tooling/dist/page-types.js"),
+      root,
+      uuid,
+      temporary,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  let exited = false;
+  const exit = child.exited;
+  const exitObserved = exit.then(
+    () => {
+      exited = true;
+    },
+    () => {
+      exited = true;
+    },
+  );
+  const stdout = Promise.resolve().then(() => new Response(child.stdout).text());
+  const stderr = Promise.resolve().then(() => new Response(child.stderr).text());
+  const joined = Promise.allSettled([exit, stdout, stderr, exitObserved] as const);
+  const failures: unknown[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let results: Awaited<typeof joined>;
+
+  try {
+    await Promise.race([
+      joined,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Declaration collision child timed out")),
+          20_000,
+        );
+      }),
+    ]);
+  } catch (error) {
+    failures.push(error);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+
+    if (!exited) {
+      try {
+        child.kill();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+
+    results = await joined;
+  }
+
+  for (const result of results) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Declaration collision child cleanup failed");
+
+  const [exitResult, stdoutResult, stderrResult] = results;
+
+  if (
+    exitResult.status !== "fulfilled" ||
+    stdoutResult.status !== "fulfilled" ||
+    stderrResult.status !== "fulfilled"
+  )
+    throw new Error("Declaration collision child did not settle successfully");
+
+  if (exitResult.value !== 0)
+    throw new Error(
+      "Declaration collision child failed: " +
+        exitResult.value +
+        "\n" +
+        stdoutResult.value +
+        stderrResult.value,
+    );
+
+  expect(await readFile(temporary, "utf8")).toBe(foreign);
+  expect(await readdir(root)).not.toContain("hesperia.d.ts");
+}, 30_000);
+
 test("generated declarations never replace an authored root declaration", async () => {
   const root = await project();
   const filename = join(root, "hesperia.d.ts");
@@ -83,9 +191,13 @@ test("the emitted check command updates route types and rejects stale parameter 
   await mkdir(oldDirectory, { recursive: true });
 
   const source =
-    'import type { Page } from "hesperia";\nexport default function User(props: Page.Props<{ queryParams: { tab?: string } }>) { return <span>{props.params.uid}:{props.queryParams().get("tab")}</span>; }';
+    'import type { Page } from "hesperia";\nexport default function User(props: Page.Props<{ queryParams: { tab?: string } }>) { const kind: "user" = props.routeData["/users/[uid]"]().kind; const missing: undefined = props.routeData["/users/[uid]"]().missing; return <span>{props.params.uid}:{kind}:{String(missing)}:{props.queryParams().get("tab")}</span>; }';
 
   await writeFile(join(oldDirectory, "+page.tsx"), source);
+  await writeFile(
+    join(oldDirectory, "+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ load: async ({ request }) => ({ kind: "user" as const, missing: undefined, path: new URL(request.url).pathname }) });',
+  );
 
   await writeFile(
     join(root, "tsconfig.json"),
@@ -115,6 +227,7 @@ test("the emitted check command updates route types and rejects stale parameter 
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
+
     return { code, output: stdout + stderr };
   };
 
@@ -131,10 +244,14 @@ test("the emitted check command updates route types and rejects stale parameter 
   expect(failed.output).toContain("uid");
 
   expect(failed.output).toContain("TS2339");
+  expect(failed.output).toMatch(/TS(?:2551|7053):[^\n]*\/users\/\[uid\]/);
 
   expect(await readFile(join(root, "hesperia.d.ts"), "utf8")).toContain('"userId": string');
 
-  await writeFile(join(newDirectory, "+page.tsx"), source.replace("params.uid", "params.userId"));
+  await writeFile(
+    join(newDirectory, "+page.tsx"),
+    source.replace("params.uid", "params.userId").replaceAll("/users/[uid]", "/users/[userId]"),
+  );
 
   expect(await invoke()).toMatchObject({ code: 0 });
 }, 30_000);

@@ -1,1 +1,3 @@
-{}
+{
+  "ignorePatterns": ["hosting/v1-capture-browser/**", "hosting/v1-capture-http/**"]
+}

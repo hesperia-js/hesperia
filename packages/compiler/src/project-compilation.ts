@@ -12,6 +12,7 @@ import {
   type VirtualModule,
 } from "./checking.ts";
 import { relative } from "node:path";
+import { sealProjectTypingEvidence } from "./typing-inputs.ts";
 
 /**
  * Compile one module, obtaining declared prop mappings from the native TypeScript checker.
@@ -69,10 +70,14 @@ export async function compileProjectModules(
   }
 }
 
-/** Emit from a retained checking session without taking ownership of its disposal. */
+/**
+ * Emit from a retained checking session without taking ownership of its disposal.
+ * Style discovery leaves the one-use typing capture for the final emission.
+ */
 export function emitCheckingSession(
   session: CheckingSession,
   options: ProjectCheckingOptions = {},
+  typingEvidence: "final" | "style-discovery" = "final",
 ): ProjectCompilation {
   const checking = session.result;
   const emitted = new Map<string, CompileResult>();
@@ -119,20 +124,27 @@ export function emitCheckingSession(
     }
   }
 
-  if (!emissionErrors.size) return { checking, modules: emitted };
+  let emittedChecking = checking;
 
-  const modulesWithEmissionErrors = checking.modules.map((module) => ({
-    ...module,
-    diagnostics: [...module.diagnostics, ...(emissionErrors.get(module.filename) ?? [])],
-  }));
-  return {
-    checking: {
+  if (emissionErrors.size) {
+    const modules = checking.modules.map((module) => ({
+      ...module,
+      diagnostics: [...module.diagnostics, ...(emissionErrors.get(module.filename) ?? [])],
+    }));
+
+    emittedChecking = {
       ...checking,
-      diagnostics: modulesWithEmissionErrors.flatMap((module) => module.diagnostics),
-      modules: modulesWithEmissionErrors,
-    },
-    modules: emitted,
-  };
+      diagnostics: modules.flatMap((module) => module.diagnostics),
+      modules,
+    };
+  }
+
+  const compilation: ProjectCompilation = { checking: emittedChecking, modules: emitted };
+
+  if (typingEvidence !== "style-discovery")
+    sealProjectTypingEvidence(session, checking, compilation);
+
+  return compilation;
 }
 
 function styleIdentity(filename: string, root: string | undefined): string {

@@ -27,7 +27,28 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
       "app.tsx",
       'import Content from "./src/App.tsx"; import Panel from "./src/Panel.html" with { type: "html" }; export default function App() { return <html><head></head><body><Content /><Panel /></body></html>; }',
     ],
-    ["hesperia.config.json", '{"allowUnsafeHTML":true}'],
+    [
+      "hesperia.config.json",
+      '{"allowUnsafeHTML":true,"target":{"version":1,"runtime":"browser","profile":"static"}}',
+    ],
+    [
+      "src/routes/+route.ts",
+      `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});` + "\n",
+    ],
+    [
+      "src/routes/+page.tsx",
+      `import Content from "../App.tsx"; import Panel from "../Panel.html" with { type: "html" }; export default function Page() { return <main><Content /><Panel /></main>; }`,
+    ],
     [
       "tsconfig.json",
       JSON.stringify({
@@ -46,7 +67,7 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
     ],
   ]);
 
-  await mkdir(join(root, "src"));
+  await mkdir(join(root, "src/routes"), { recursive: true });
 
   try {
     for (const [name, contents] of files) await writeFile(join(root, name), contents);
@@ -111,6 +132,8 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
       await unlink(join(root, name)).catch((error) => {
         if (error.code !== "ENOENT") throw error;
       });
+
+    await rmdir(join(root, "src/routes"));
 
     await rmdir(join(root, "src"));
 
@@ -259,5 +282,6 @@ test("final browser maps preserve plugin source identities, source roots, and ca
 
 function position(source: string, offset: number): { line: number; column: number } {
   const prefix = source.slice(0, offset);
+
   return { line: prefix.split("\n").length, column: offset - prefix.lastIndexOf("\n") - 1 };
 }

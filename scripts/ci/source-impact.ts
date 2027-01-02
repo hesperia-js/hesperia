@@ -83,6 +83,7 @@ function parseJson(value: string, label: string): unknown {
     return JSON.parse(value) as unknown;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+
     throw new Error(`${label} is not valid JSON: ${detail}`);
   }
 }
@@ -154,6 +155,7 @@ function runGitBytes(repoPath: string, args: readonly string[], input?: Buffer):
 
   if (result.error || result.status !== 0) {
     const detail = result.error?.message ?? result.stderr?.toString("utf8").trim();
+
     throw new Error(`git ${args.join(" ")} failed${detail ? `: ${detail}` : ""}`);
   }
 
@@ -190,9 +192,11 @@ function readGraph(
 } {
   try {
     const value = readRevisionFile(repoPath, commit, path);
+
     return { graph: parseGraph(value, `Dependency graph ${side} (${path})`) };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+
     return {
       graph: {
         nodes: new Set(),
@@ -250,6 +254,7 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
     if (end < 0) break;
 
     const record = tree.subarray(offset, end).toString("utf8");
+
     offset = end + 1;
     const tab = record.indexOf("\t");
 
@@ -365,7 +370,9 @@ function readWorkspaceSnapshot(repoPath: string): SourceSnapshot {
 
     try {
       const content = readFileSync(resolve(repoPath, ...path.split("/")), "utf8");
+
       jsonFiles.set(path, content);
+
       if (path === "package.json" || path.endsWith("/package.json"))
         packageJsons.set(path, content);
     } catch (error) {
@@ -381,6 +388,10 @@ function readWorkspaceSnapshot(repoPath: string): SourceSnapshot {
 interface WorkspacePackageIndex {
   readonly names: ReadonlySet<string>;
   readonly sourceBySpecifier: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly ownersByName: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly ownersBySpecifier: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly safeConditionalSpecifiers: ReadonlySet<string>;
+  readonly incompleteConditionalSpecifiers: ReadonlySet<string>;
   readonly issues: readonly string[];
 }
 
@@ -442,12 +453,14 @@ function packageExportEntries(
   if (manifest.exports && typeof manifest.exports === "object") {
     const exports = asRecord(manifest.exports, "Package exports");
     const hasSubpathKeys = Object.keys(exports).some((key) => key === "." || key.startsWith("./"));
+
     return hasSubpathKeys ? Object.entries(exports) : [[".", exports]];
   }
 
   const rootTargets = [manifest.source, manifest.types, manifest.module, manifest.main].filter(
     (target): target is string => typeof target === "string",
   );
+
   return rootTargets.length > 0 ? [[".", rootTargets]] : [];
 }
 
@@ -461,6 +474,25 @@ function targetStrings(value: unknown): string[] {
   }
 
   return [];
+}
+
+function conditionalTargetStrings(value: unknown): string[] | undefined {
+  if (typeof value === "string") return [value];
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+
+  const entries = Object.values(value as Record<string, unknown>);
+
+  if (entries.length === 0) return undefined;
+  const targets: string[] = [];
+
+  for (const entry of entries) {
+    const nested = conditionalTargetStrings(entry);
+
+    if (!nested) return undefined;
+    targets.push(...nested);
+  }
+
+  return targets;
 }
 
 function packageSpecifier(packageName: string, exportName: string): string | undefined {
@@ -477,6 +509,10 @@ function workspacePackageIndex(
 ): WorkspacePackageIndex {
   const names = new Set<string>();
   const sourceBySpecifier = new Map<string, Set<string>>();
+  const ownersByName = new Map<string, Set<string>>();
+  const ownersBySpecifier = new Map<string, Set<string>>();
+  const safeConditionalSpecifiers = new Set<string>();
+  const incompleteConditionalSpecifiers = new Set<string>();
   const issues: string[] = [];
 
   for (const [manifestPath, contents] of packageJsons) {
@@ -500,6 +536,10 @@ function workspacePackageIndex(
     if (!packageName) continue;
 
     names.add(packageName);
+    const nameOwners = ownersByName.get(packageName) ?? new Set<string>();
+
+    nameOwners.add(manifestPath);
+    ownersByName.set(packageName, nameOwners);
 
     const packageRoot = posix.dirname(manifestPath) === "." ? "" : posix.dirname(manifestPath);
 
@@ -508,6 +548,10 @@ function workspacePackageIndex(
 
       if (!specifier) continue;
 
+      const specifierOwners = ownersBySpecifier.get(specifier) ?? new Set<string>();
+
+      specifierOwners.add(manifestPath);
+      ownersBySpecifier.set(specifier, specifierOwners);
       const sources = sourceBySpecifier.get(specifier) ?? new Set<string>();
 
       for (const target of targetStrings(rawTarget)) {
@@ -517,10 +561,32 @@ function workspacePackageIndex(
       }
 
       if (sources.size > 0) sourceBySpecifier.set(specifier, sources);
+
+      if (typeof rawTarget === "object" && rawTarget !== null && !Array.isArray(rawTarget)) {
+        const targets = conditionalTargetStrings(rawTarget);
+        const complete =
+          targets !== undefined &&
+          targets.every(
+            (target) =>
+              new Set(exportSourceCandidates(packageRoot, target).filter((path) => paths.has(path)))
+                .size === 1,
+          );
+
+        if (complete) safeConditionalSpecifiers.add(specifier);
+        else incompleteConditionalSpecifiers.add(specifier);
+      }
     }
   }
 
-  return { names, sourceBySpecifier, issues };
+  return {
+    names,
+    sourceBySpecifier,
+    ownersByName,
+    ownersBySpecifier,
+    safeConditionalSpecifiers,
+    incompleteConditionalSpecifiers,
+    issues,
+  };
 }
 
 function matchingWorkspaceNames(specifier: string, packages: WorkspacePackageIndex): string[] {
@@ -657,6 +723,7 @@ function fixedConfigurationTargets(program: AstNode, paths: ReadonlySet<string>)
       return undefined;
 
     const entries = bindings.get(identifier.name);
+
     return entries?.length === 1 ? entries[0] : undefined;
   };
 
@@ -666,6 +733,7 @@ function fixedConfigurationTargets(program: AstNode, paths: ReadonlySet<string>)
     names: readonly string[],
   ) => {
     const binding = unique(value);
+
     return (
       binding?.imported &&
       modules.includes(binding.imported.source) &&
@@ -712,6 +780,7 @@ function fixedConfigurationTargets(program: AstNode, paths: ReadonlySet<string>)
     const targets = [...paths].filter(
       (path) => posix.basename(path).toLowerCase() === "hesperia.config.ts",
     );
+
     return targets.length > 0 ? targets : undefined;
   };
 }
@@ -844,12 +913,24 @@ function collectModuleSpecifiers(
   const specifiers = new Set<string>();
   const unresolvedExpressions = new Set<string>();
   const dynamicTargets = new Set<string>();
-  const configurationTargets = fixedConfigurationTargets(
-    parsed.program as unknown as AstNode,
-    paths,
-  );
-  const moduleLoading = aliasedModuleLoading(parsed.program as unknown as AstNode);
+  const program = parsed.program as unknown as AstNode;
+  let configurationTargets: ReturnType<typeof fixedConfigurationTargets> | undefined;
+  const moduleLoading = aliasedModuleLoading(program);
   let opaque = false;
+
+  const addLiteral = (literal: unknown): boolean => {
+    if (typeof literal === "object" && literal !== null) {
+      const record = literal as Record<string, unknown>;
+
+      if (record.type === "Literal" && typeof record.value === "string") {
+        specifiers.add(record.value);
+
+        return true;
+      }
+    }
+
+    return false;
+  };
 
   const visit = (value: unknown): void => {
     if (Array.isArray(value)) {
@@ -890,20 +971,6 @@ function collectModuleSpecifiers(
         opaque = true;
     }
 
-    const addLiteral = (literal: unknown): boolean => {
-      if (typeof literal === "object" && literal !== null) {
-        const record = literal as Record<string, unknown>;
-
-        if (record.type === "Literal" && typeof record.value === "string") {
-          specifiers.add(record.value);
-
-          return true;
-        }
-      }
-
-      return false;
-    };
-
     if (
       nodeType === "ImportDeclaration" ||
       nodeType === "ExportNamedDeclaration" ||
@@ -912,6 +979,7 @@ function collectModuleSpecifiers(
       addLiteral(node.source);
     } else if (nodeType === "ImportExpression") {
       if (!addLiteral(node.source)) {
+        configurationTargets ??= fixedConfigurationTargets(program, paths);
         const targets = configurationTargets(node);
 
         if (targets) for (const target of targets) dynamicTargets.add(target);
@@ -943,12 +1011,13 @@ function collectModuleSpecifiers(
     for (const child of Object.values(node)) visit(child);
   };
 
-  visit(parsed.program);
+  visit(program);
 
   const issue =
     unresolvedExpressions.size > 0
       ? `Could not resolve non-literal ${[...unresolvedExpressions].join(" and non-literal ")} dependencies from ${path}`
       : undefined;
+
   opaque ||=
     unresolvedExpressions.size > 0 ||
     [...specifiers].some((specifier) =>
@@ -1020,6 +1089,7 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
       Array.isArray(record.compilerOptions)
     )
       return undefined;
+
     return { record, compilerOptions: { ...inherited, ...record.compilerOptions }, hasFiles };
   };
 
@@ -1035,7 +1105,9 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
     if (typeof manifest.name !== "string" || !manifest.name) continue;
     const scripts = manifest.scripts as Record<string, unknown> | undefined;
     const command = typeof scripts?.build === "string" ? scripts.build : "";
-    const match = /^(?:bunx )?tsc -p ([A-Za-z0-9_./-]+\.json)$/.exec(command);
+    const match = /^(?:bunx (?:--bun --no-install )?)?tsc -p ([A-Za-z0-9_./-]+\.json)$/.exec(
+      command,
+    );
 
     if (!match?.[1]) continue;
     const directory = posix.dirname(manifestPath);
@@ -1062,12 +1134,14 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
       config.record.exclude.length !== 0
     )
       continue;
+
     const configDirectory = posix.dirname(configPath);
     const root = posix.normalize(posix.join(configDirectory, ownOptions.rootDir));
     const out = posix.normalize(posix.join(configDirectory, ownOptions.outDir));
 
     if (root === out || !root.startsWith(`${directory}/`) || !out.startsWith(`${directory}/`))
       continue;
+
     const relativeRoot = posix.relative(configDirectory, root);
     const includes = config.record.include;
 
@@ -1096,6 +1170,7 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
       const output =
         posix.join(out, posix.relative(root, source)).slice(0, -extension.length) + emitted;
       const sources = outputs.get(output) ?? new Set<string>();
+
       sources.add(source);
 
       outputs.set(output, sources);
@@ -1136,8 +1211,10 @@ function resolveRelativeImport(
   }
 
   const tracked = candidates.find((candidate) => paths.has(candidate));
+
   if (tracked) return tracked;
   const sources = emittedSources.get(base);
+
   return sources?.size === 1 ? [...sources][0] : undefined;
 }
 
@@ -1172,20 +1249,36 @@ function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGrap
     }
 
     for (const specifier of parsed.specifiers) {
-      let dependency = resolveRelativeImport(consumer, specifier, snapshot.paths, emittedSources);
+      const relative = resolveRelativeImport(consumer, specifier, snapshot.paths, emittedSources);
+      let dependencies = relative ? [relative] : [];
       let unresolvedWorkspaceImport = false;
 
-      if (!dependency && isWorkspaceImport(specifier, packages)) {
+      if (dependencies.length === 0 && isWorkspaceImport(specifier, packages)) {
         const sources = packages.sourceBySpecifier.get(specifier);
+        const ownerName = matchingWorkspaceNames(specifier, packages)[0];
+        const uniqueOwner =
+          ownerName !== undefined &&
+          packages.ownersByName.get(ownerName)?.size === 1 &&
+          packages.ownersBySpecifier.get(specifier)?.size === 1;
 
-        if (sources?.size === 1) dependency = [...sources][0];
+        if (
+          uniqueOwner &&
+          !packages.incompleteConditionalSpecifiers.has(specifier) &&
+          (sources?.size === 1 ||
+            (sources !== undefined &&
+              sources.size > 1 &&
+              packages.safeConditionalSpecifiers.has(specifier)))
+        )
+          dependencies = [...sources];
         else unresolvedWorkspaceImport = true;
       }
 
-      if (dependency) {
-        nodes.add(dependency);
+      if (dependencies.length > 0) {
+        for (const dependency of dependencies) {
+          nodes.add(dependency);
 
-        edges.push({ consumer, dependency, revisions: [] });
+          edges.push({ consumer, dependency, revisions: [] });
+        }
       } else if (
         specifier.startsWith(".") ||
         specifier.startsWith("@/") ||
@@ -1228,6 +1321,7 @@ function safeAcquireSourceGraph(
     return { graph: acquire() };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+
     return {
       graph: {
         nodes: new Set(),
@@ -1544,6 +1638,7 @@ export function readSourceImpact(options: {
     ...headGraph.issues.map((issue) => `Workspace head source graph is incomplete: ${issue}`),
     ...workspaceStateReasons(repoPath, head),
   ].filter((reason): reason is string => reason !== undefined);
+
   return {
     base,
     head,
