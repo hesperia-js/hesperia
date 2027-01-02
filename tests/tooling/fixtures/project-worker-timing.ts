@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   fstatSync,
@@ -63,6 +64,8 @@ type PreloadTiming = {
 type TimingDetail =
   | PreloadTiming
   | EntrySample
+  | PhaseWindow
+  | PhaseMapping
   | { readonly stage: "call.begin" | "seed.begin" | "spawn.return" }
   | ({ readonly stage: "seed.settled" } & SeedFields)
   | { readonly stage: "exit.observed"; readonly exitCode: number }
@@ -116,7 +119,8 @@ const entries = [
   ["frame", "tooling/src/project-worker.ts", "writeWorkerFrame", 1],
 ] as const;
 
-type CounterFile = Pick<CoverageFile, "path" | "fnMap" | "f">;
+type CounterFile = Pick<CoverageFile, "path" | "fnMap" | "f"> &
+  Partial<Pick<CoverageFile, "statementMap" | "s" | "__hesperiaInstrumentedSourceSha256">>;
 type Counters = Readonly<Record<string, CounterFile>>;
 type EntrySample = {
   readonly stage: "child.sample";
@@ -130,12 +134,303 @@ type EntrySample = {
 const headerWords = 6;
 const extendedWords = headerWords + 3 * entries.length;
 
+const phaseCalls = new Set<WorkerCall>(["reload.second.production", "refuse-host-capability"]);
+
+// The coordinates are authored Istanbul statement starts on signed #400.
+const phaseSites = [
+  ["tooling/src/project-worker.ts", 489, 22], // after loader, before request read
+  ["tooling/src/project.ts", 5382, 24], // actual project configuration
+  ["tooling/src/project.ts", 5384, 2], // config returned
+  ["tooling/src/project.ts", 4637, 16], // authored source discovery
+  ["tooling/src/project.ts", 4663, 18], // initial file walk returned
+  ["tooling/src/project.ts", 4693, 2], // import loop returned
+  ["tooling/src/project.ts", 27538, 33], // plugin source/config preparation
+  ["tooling/src/project.ts", 27563, 2], // import preparation and transforms returned
+  ["tooling/src/project.ts", 28158, 27], // authored checking entered
+  ["tooling/src/project.ts", 28163, 2], // authored checking returned
+  ["tooling/src/project.ts", 28606, 6], // final native checking entered
+  ["tooling/src/project.ts", 28608, 4], // final session owned
+  ["tooling/src/project.ts", 29684, 33], // browser compiler emission
+  ["tooling/src/project.ts", 29688, 6], // browser compiler emission returned
+  ["tooling/src/project.ts", 6376, 17], // actual browser Bun.build
+  ["tooling/src/project.ts", 6641, 2], // Bun.build returned
+] as const;
+
+const phasePairs = [
+  ["pre-entry", null, 0],
+  ["entry", 0, 1],
+  ["config", 1, 2],
+  ["load", 3, 4],
+  ["imports", 4, 5],
+  ["inputs", 6, 7],
+  ["check1", 8, 9],
+  ["check2", 10, 11],
+  ["emit", 12, 13],
+  ["host", 14, 15],
+] as const;
+
+// Address every checkpoint in memory. Publish in-progress only at important boundaries.
+const phaseFlushSites =
+  (1 << 5) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14) | (1 << 15);
+const phaseHeaderWords = 5;
+const phaseDataWords = phaseHeaderWords + 2 * phaseSites.length;
+const phaseDigestWords = 8;
+const phaseWords = phaseDataWords + phaseDigestWords;
+const phaseMasks = (1 << phaseSites.length) - 1;
+
+type PhaseWindow = {
+  readonly stage: "child.phase";
+  readonly phase: (typeof phasePairs)[number][0];
+  readonly begin?: readonly [number | null, number];
+  readonly end?: readonly [number | null, number];
+  readonly terminal: boolean;
+};
+
+type PhaseMapping = {
+  readonly stage: "child.phase-map";
+} & (
+  | { readonly available: false }
+  | {
+      readonly available: true;
+      readonly seeded: number;
+      readonly live: number;
+      readonly invalid: number;
+      readonly terminal: boolean;
+    }
+);
+
+type StatementRow = Pick<CoverageFile, "path" | "statementMap" | "s"> &
+  Pick<CoverageFile, "__hesperiaInstrumentedSourceSha256">;
+type PhaseSite = NonNullable<ReturnType<typeof bindPhaseSite>>;
+
+function bindPhaseSite(seed: Counters, root: string, index: number) {
+  const [source, line, column] = phaseSites[index]!;
+  const path = resolve(root, "packages", source);
+  const file = seed[path];
+
+  if (file?.path !== path) return;
+
+  const statementMap = file.statementMap;
+
+  if (!statementMap || !file.s) return;
+
+  const keys = Object.keys(statementMap).filter((key) => {
+    const { start, end } = statementMap[key]!;
+
+    return start.line === line && start.column === column && end != null;
+  });
+
+  if (keys.length !== 1 || file.s[keys[0]!] !== 0) return;
+
+  const key = keys[0]!;
+  const end = statementMap[key]!.end!;
+  const identity = file.__hesperiaInstrumentedSourceSha256;
+
+  if (!identity) return;
+
+  return { path, key, line, column, end, identity, bit: 1 << index };
+}
+
+function phaseCount(site: PhaseSite, coverage: Counters): number | "invalid" | undefined {
+  const file = Object.getOwnPropertyDescriptor(coverage, site.path)?.value as
+    | StatementRow
+    | undefined;
+
+  if (!file) return;
+  if (file.path !== site.path || !file.statementMap || !file.s) return "invalid";
+
+  // The worker entry can exit before its generated identity footer runs. The exact
+  // prepared coordinate still binds its bootstrap row under the admitted loader.
+  if (
+    file.__hesperiaInstrumentedSourceSha256 !== undefined &&
+    file.__hesperiaInstrumentedSourceSha256 !== site.identity
+  )
+    return "invalid";
+
+  const location = file.statementMap[site.key];
+  const count = Object.getOwnPropertyDescriptor(file.s, site.key)?.value;
+
+  if (
+    !location?.end ||
+    location.start.line !== site.line ||
+    location.start.column !== site.column ||
+    location.end.line !== site.end.line ||
+    location.end.column !== site.end.column ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 0
+  )
+    return "invalid";
+
+  return count;
+}
+
+function createPhaseSampler(root: string, seed: Counters, current: () => Counters | undefined) {
+  // Only called for the two focused children after their parent provisions the side slot.
+  const probes = phaseSites.map((_, index) => bindPhaseSite(seed, root, index));
+  const seeded = probes.reduce((mask, site) => mask | (site?.bit ?? 0), 0);
+  let first = true;
+  let previousClear = 0;
+  let previousStart = 0;
+  let seen = 0;
+  let confirmed = 0;
+  let invalid = 0;
+
+  return (slot: Uint32Array, time: () => number): boolean => {
+    try {
+      const before = Math.floor(time());
+      const live = current();
+      let hits = 0;
+      let clear = 0;
+      let lost = 0;
+
+      for (const site of probes) {
+        if (!live || !site) continue;
+        const count = phaseCount(site, live);
+
+        if (count === undefined) {
+          if (confirmed & site.bit) lost |= site.bit;
+          continue;
+        }
+
+        if (count === "invalid") {
+          lost |= site.bit;
+          continue;
+        }
+
+        confirmed |= site.bit;
+
+        if (count === 0) {
+          if (seen & site.bit) lost |= site.bit;
+          clear |= site.bit;
+        } else if (count === 1) {
+          hits |= site.bit;
+        } else {
+          lost |= site.bit;
+        }
+      }
+
+      if (!live) lost |= confirmed;
+
+      const after = Math.ceil(time());
+
+      if (
+        !Number.isSafeInteger(before) ||
+        !Number.isSafeInteger(after) ||
+        before < previousStart ||
+        after < before ||
+        after >= 0xffff_ffff
+      )
+        return false;
+
+      const newlyInvalid = lost & ~invalid;
+
+      invalid |= lost;
+      const entered = hits & ~seen & ~invalid;
+
+      for (let i = 0; i < probes.length; i++) {
+        if ((entered & (1 << i)) === 0) continue;
+        const offset = phaseHeaderWords + 2 * i;
+
+        slot[offset] = previousClear & (1 << i) ? previousStart + 1 : 0;
+        slot[offset + 1] = after + 1;
+      }
+
+      slot[1] = 1;
+      slot[2] = invalid;
+      slot[3] = seeded;
+      slot[4] = confirmed;
+      previousClear = clear;
+      previousStart = before;
+      seen |= hits;
+
+      const publish = first || newlyInvalid !== 0 || (entered & phaseFlushSites) !== 0;
+
+      first = false;
+      return publish;
+    } catch {
+      previousClear = 0;
+      return false;
+    }
+  };
+}
+
+function phasePayload(slot: Uint32Array): Uint8Array {
+  return new Uint8Array(slot.buffer, slot.byteOffset, phaseDataWords * 4);
+}
+
+function phaseDigest(slot: Uint32Array): Uint8Array {
+  return new Uint8Array(slot.buffer, slot.byteOffset + phaseDataWords * 4, phaseDigestWords * 4);
+}
+
+function sealPhaseSlot(slot: Uint32Array): void {
+  phaseDigest(slot).set(createHash("sha256").update(phasePayload(slot)).digest());
+}
+
+function phaseMapping(slot: Uint32Array, childPid: number | undefined): PhaseMapping {
+  const [pid, state, invalid, seeded, live] = slot;
+
+  if (
+    pid !== childPid ||
+    (state !== 1 && state !== 2) ||
+    seeded! > phaseMasks ||
+    ((invalid! | live!) & ~seeded!) !== 0
+  )
+    return { stage: "child.phase-map", available: false };
+
+  const expected = createHash("sha256").update(phasePayload(slot)).digest();
+  const saved = phaseDigest(slot);
+
+  if (!expected.every((byte, index) => byte === saved[index]))
+    return { stage: "child.phase-map", available: false };
+
+  return {
+    stage: "child.phase-map",
+    available: true,
+    seeded: seeded!,
+    live: live!,
+    invalid: invalid!,
+    terminal: state === 2,
+  };
+}
+
+function readPhaseWindows(slot: Uint32Array): PhaseWindow[] {
+  const bound = (index: number): readonly [number | null, number] | undefined => {
+    if (slot[2]! & (1 << index)) return;
+    const offset = phaseHeaderWords + 2 * index;
+    const after = slot[offset]!;
+    const by = slot[offset + 1]!;
+
+    return by && after <= by ? [after ? after - 1 : null, by - 1] : undefined;
+  };
+
+  return phasePairs.flatMap(([phase, start, finish]) => {
+    const begin = start === null ? ([0, 0] as const) : bound(start);
+    const end = bound(finish);
+
+    if ((!begin && !end) || (start === null && !end)) return [];
+    if (begin && end && end[1] < begin[1]) return [];
+    return [
+      {
+        stage: "child.phase" as const,
+        phase,
+        ...(begin ? { begin } : {}),
+        ...(end ? { end } : {}),
+        terminal: slot[1] === 2,
+      },
+    ];
+  });
+}
+
 /** Read the existing worker counters without changing their values or installing hooks on them. */
+type SampleCounters = (slot: Uint32Array, elapsed: () => number) => boolean;
+type EntrySampler = SampleCounters & { readonly phases: () => SampleCounters };
+
 export function workerEntrySampler(
   root: string,
   seed: Counters,
   current: () => Counters | undefined,
-): (slot: Uint32Array, elapsed: () => number) => boolean {
+): EntrySampler {
   const probes = entries.map(([, source, name, threshold], index) => {
     const path = resolve(root, "packages", source);
     const prepared = seed[path];
@@ -157,7 +452,7 @@ export function workerEntrySampler(
   let previousClear = 0;
   let previousStart = 0;
 
-  return (slot: Uint32Array, elapsed: () => number): boolean => {
+  const sample: SampleCounters = (slot, elapsed) => {
     try {
       const beforeMs = Math.floor(elapsed());
       const coverage = current();
@@ -221,18 +516,31 @@ export function workerEntrySampler(
       return false;
     }
   };
+
+  return Object.assign(sample, { phases: () => createPhaseSampler(root, seed, current) });
 }
 
-// Only the six effects calls have room for observations. At most eight polls publish,
-// after the mutable counters have been read. The timer cannot keep a worker alive.
+// Use the original unref-ed 250 ms timer and limit. The two targeted calls may also
+// publish phase brackets through the same slot, after both counter sweeps finish.
 function startSampling(
   path: string,
   slot: Uint32Array,
   ready: number,
   prepare: () => ReturnType<typeof workerEntrySampler>,
+  entriesSlot: Uint32Array | undefined,
+  phaseSlot: Uint32Array | undefined,
 ): (() => void) | undefined {
   try {
     const sample = prepare();
+    let samplePhases: SampleCounters | undefined;
+
+    try {
+      if (phaseSlot) samplePhases = sample.phases();
+    } catch {
+      // An unavailable phase map cannot suppress the existing entry sampler.
+    }
+
+    let phaseWrites = 0;
     let polls = 0;
     let stopped = false;
 
@@ -242,11 +550,30 @@ function startSampling(
       if (stopped) return;
 
       try {
-        const changed = sample(slot, elapsed);
+        const changed = entriesSlot ? sample(entriesSlot, elapsed) : false;
+        const phaseChanged = phaseSlot && samplePhases?.(phaseSlot, elapsed);
 
         polls++;
 
-        if ((changed && !transferSample(path, slot, true)) || polls >= 360) {
+        const publishPhase = phaseChanged && phaseWrites < 8;
+
+        if (publishPhase && !changed) phaseWrites++;
+
+        let published = true;
+
+        if (changed || publishPhase) {
+          try {
+            if (phaseSlot?.[1] === 1) sealPhaseSlot(phaseSlot);
+          } catch {
+            // Continue recording the original header and entries if phase sealing fails.
+            phaseSlot?.fill(0);
+            samplePhases = undefined;
+          }
+
+          published = transferSample(path, slot, true);
+        }
+
+        if (!published || polls >= 360) {
           stopped = true;
           clearInterval(timer);
         }
@@ -269,7 +596,23 @@ function startSampling(
     return () => {
       stopped = true;
       clearInterval(timer);
-      sample(slot, elapsed);
+      if (entriesSlot) sample(entriesSlot, elapsed);
+
+      if (phaseSlot && samplePhases) {
+        try {
+          const previousState = phaseSlot[1]!;
+
+          phaseSlot[1] = 0;
+          samplePhases(phaseSlot, elapsed);
+
+          if (phaseSlot.at(1) === 1) phaseSlot[1] = 2;
+          else phaseSlot[1] = previousState;
+
+          if (phaseSlot[1]) sealPhaseSlot(phaseSlot);
+        } catch {
+          phaseSlot.fill(0);
+        }
+      }
     };
   } catch {
     return undefined;
@@ -320,10 +663,18 @@ export function observeChildPreload(
 
     const ready = performance.now();
     const path = clockPath(captureDirectory, invocationId);
-    const extended =
-      lstatSync(path, { throwIfNoEntry: false })?.size ===
-      extendedWords * Uint32Array.BYTES_PER_ELEMENT;
-    const sample = new Uint32Array(extended ? extendedWords : headerWords);
+    const words =
+      (lstatSync(path, { throwIfNoEntry: false })?.size ?? 0) / Uint32Array.BYTES_PER_ELEMENT;
+    const extended = words === extendedWords || words === extendedWords + phaseWords;
+    const originalWords = extended ? extendedWords : headerWords;
+    const phases = words === originalWords + phaseWords;
+
+    if (words !== originalWords && !phases) return undefined;
+
+    const sample = new Uint32Array(words);
+    const phaseSlot = phases ? sample.subarray(originalWords) : undefined;
+
+    if (phaseSlot) phaseSlot[0] = process.pid;
 
     sample.set([
       process.pid,
@@ -337,7 +688,17 @@ export function observeChildPreload(
     // The parent provisions the slot. Each mark is usable even if the next one is missing.
     if (!transferSample(path, sample, true)) return undefined;
 
-    const stop = extended ? startSampling(path, sample, ready, prepare) : undefined;
+    const stop =
+      extended || phaseSlot
+        ? startSampling(
+            path,
+            sample,
+            ready,
+            prepare,
+            extended ? sample.subarray(0, extendedWords) : undefined,
+            phaseSlot,
+          )
+        : undefined;
     let terminal: number | undefined;
 
     return (captured) => {
@@ -501,9 +862,11 @@ export function bindProjectWorkerTiming(
     observePreload(captureDirectory) {
       try {
         const path = clockPath(captureDirectory, invocationId);
-        const slot = new Uint32Array(
-          effectsBuilds.some((name) => name === observation.call) ? extendedWords : headerWords,
-        );
+        const originalWords = effectsBuilds.some((name) => name === observation.call)
+          ? extendedWords
+          : headerWords;
+        const phases = phaseCalls.has(observation.call);
+        const slot = new Uint32Array(originalWords + (phases ? phaseWords : 0));
 
         writeFileSync(path, slot, { flag: "wx", mode: 0o600 });
 
@@ -511,11 +874,26 @@ export function bindProjectWorkerTiming(
           try {
             const sample = readChildSample(path, observation.childPid, slot);
 
-            if (!sample) return;
+            if (sample) {
+              report(observation, sample);
 
-            report(observation, sample);
+              for (const group of readWorkerEntries(slot.subarray(0, originalWords))) {
+                report(observation, group);
+              }
+            }
 
-            for (const group of readWorkerEntries(slot)) report(observation, group);
+            if (phases) {
+              const phaseSlot = slot.subarray(originalWords);
+              const mapping = sample
+                ? phaseMapping(phaseSlot, observation.childPid)
+                : ({ stage: "child.phase-map", available: false } as const);
+
+              report(observation, mapping);
+
+              if (mapping.available) {
+                for (const window of readPhaseWindows(phaseSlot)) report(observation, window);
+              }
+            }
           } catch {
             // Retirement may run long after the original operation failed or timed out.
           }
